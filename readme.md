@@ -1,5 +1,8 @@
 # Isocline for cjsh
 
+This repository mirrors [the Isocline directory in cjsh](https://github.com/cjshell/cjsh/tree/master/cjsh-isocline).
+Each stable cjsh release updates the mirror. All development happens in [cjshell/cjsh](https://github.com/cjshell/cjsh).
+
 [![Build and test](https://github.com/cjshell/isocline/actions/workflows/ci.yml/badge.svg)](https://github.com/cjshell/isocline/actions/workflows/ci.yml)
 [Releases](https://github.com/cjshell/isocline/releases) · [C API](cjsh-isocline/src/isocline.h) · [Example](test/example.c)
 
@@ -73,8 +76,8 @@ Each stable release from `v2.0.3` onward uses the corresponding cjsh tag.
 The number identifies the cjsh release. Review the public header for API changes before you upgrade.
 The `main` branch can contain newer development code.
 
-- Submit editor changes and regression tests to [cjshell/cjsh](https://github.com/cjshell/cjsh/tree/master/cjsh-isocline).
-- Submit standalone build, packaging, or generator changes here.
+- [Report issues](https://github.com/cjshell/cjsh/issues) in cjsh.
+- [Submit changes and regression tests](https://github.com/cjshell/cjsh/blob/master/CONTRIBUTING.md) in cjsh.
 - Read [CJSH_COMMIT](CJSH_COMMIT) for the exact source commit of the mirrored directory.
 
 Maintainers can [publish or retry a release](https://github.com/cjshell/isocline/actions/workflows/publish.yml) with a published stable cjsh tag.

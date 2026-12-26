@@ -15,6 +15,13 @@ set_target_properties(
 
 add_test(NAME isocline_colors COMMAND isocline_test_colors)
 
+add_executable(isocline_test_library single_header_test.c)
+target_link_libraries(isocline_test_library PRIVATE isocline::isocline)
+add_test(
+    NAME isocline_library
+    COMMAND isocline_test_library "${CMAKE_CURRENT_SOURCE_DIR}/single_header_input.txt"
+)
+
 # Build from an isolated copy: the single header must need no library sources,
 # internal include directories, or prebuilt isocline library.
 set(ISOCLINE_SINGLE_HEADER_TEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/single-header")
@@ -41,6 +48,15 @@ add_executable(
 target_link_libraries(isocline_test_single_header PRIVATE Threads::Threads)
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(isocline_test_single_header PRIVATE -Wall -Wextra -Werror)
+endif()
+# Keep GCC diagnostics visible for unmodified cjsh snapshots, including older releases.
+# The public API client still treats every warning as an error.
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 8)
+    set_source_files_properties(
+        "${ISOCLINE_SINGLE_HEADER_TEST_DIR}/single_header_impl.c"
+        PROPERTIES COMPILE_OPTIONS
+        "-Wno-error=type-limits;-Wno-error=unused-result;-Wno-error=stringop-truncation;-Wno-error=format-truncation"
+    )
 endif()
 set_target_properties(
     isocline_test_single_header

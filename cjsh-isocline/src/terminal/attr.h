@@ -34,10 +34,6 @@
 #include "common.h"
 #include "stringbuf.h"
 
-//-------------------------------------------------------------
-// text attributes
-//-------------------------------------------------------------
-
 #define IC_ON (1)
 #define IC_OFF (-1)
 #define IC_NONE (0)
@@ -53,6 +49,7 @@ typedef struct attr_s {
         signed int italic;
         ic_color_t underline_color;
     } x;
+    bool brace_skip;
 } attr_t;
 
 ic_private attr_t attr_none(void);
@@ -65,10 +62,6 @@ ic_private attr_t attr_update_with(attr_t attr, attr_t newattr);
 
 ic_private attr_t attr_from_sgr(const char* s, ssize_t len);
 ic_private attr_t attr_from_esc_sgr(const char* s, ssize_t len);
-
-//-------------------------------------------------------------
-// attribute buffer used for rich rendering
-//-------------------------------------------------------------
 
 struct attrbuf_s;
 typedef struct attrbuf_s attrbuf_t;
@@ -86,6 +79,8 @@ ic_private void attrbuf_update_at(attrbuf_t* ab, ssize_t pos, ssize_t count, att
 ic_private void attrbuf_insert_at(attrbuf_t* ab, ssize_t pos, ssize_t count, attr_t attr);
 
 ic_private attr_t attrbuf_attr_at(attrbuf_t* ab, ssize_t pos);
+ic_private bool attrbuf_brace_skip_at(attrbuf_t* ab, ssize_t pos);
+ic_private void attrbuf_brace_skip_at_set(attrbuf_t* ab, ssize_t pos);
 ic_private void attrbuf_delete_at(attrbuf_t* ab, ssize_t pos, ssize_t count);
 
 #endif  // IC_ATTR_H

@@ -35,8 +35,8 @@
 #include "isocline_typeahead.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <string.h>
 #include <sys/types.h>
 
 #include "common.h"
@@ -50,10 +50,13 @@ static bool typeahead_capture_allowed(ic_env_t* env) {
     if (env == NULL || !env->typeahead_enabled) {
         return false;
     }
-    if (env->typeahead_capture_allowed_callback == NULL) {
-        return true;
+    if (env->typeahead_capture_allowed_callback != NULL &&
+        !env->typeahead_capture_allowed_callback(env->typeahead_capture_allowed_arg)) {
+        return false;
     }
-    return env->typeahead_capture_allowed_callback(env->typeahead_capture_allowed_arg);
+    // The reader without the editor reads the terminal directly. No code gives it captured
+    // bytes, so a capture loses them.
+    return !env->noedit;
 }
 
 static bool typeahead_has_buffers(ic_env_t* env) {
@@ -231,39 +234,17 @@ static void assign_last_pending_segment(ic_env_t* env, stringbuf_t* normalized) 
         return;
     }
 
-    if (data[len - 1] == '\r') {
-        ssize_t last_non_return = -1;
-        for (ssize_t i = len - 1; i >= 0; --i) {
-            if (data[i] != '\r') {
-                last_non_return = i;
-                break;
-            }
-        }
-
-        ssize_t segment_start = 0;
-        if (last_non_return >= 0) {
-            for (ssize_t i = last_non_return; i >= 0; --i) {
-                if (data[i] == '\r') {
-                    segment_start = i + 1;
-                    break;
-                }
-            }
-        }
-        assign_input_view(env, data + segment_start, len - segment_start);
-    } else {
-        ssize_t last_return = -1;
-        for (ssize_t i = len - 1; i >= 0; --i) {
-            if (data[i] == '\r') {
-                last_return = i;
-                break;
-            }
-        }
-        if (last_return < 0) {
-            assign_input_view(env, data, len);
-        } else {
-            assign_input_view(env, data + last_return + 1, len - (last_return + 1));
-        }
+    // Keep the bytes after the last CR that comes before the last non-CR byte.
+    ssize_t last_non_return = len - 1;
+    while (last_non_return >= 0 && data[last_non_return] == '\r') {
+        last_non_return--;
     }
+    ssize_t segment_start = last_non_return;
+    while (segment_start >= 0 && data[segment_start] != '\r') {
+        segment_start--;
+    }
+    segment_start++;
+    assign_input_view(env, data + segment_start, len - segment_start);
 
     const ssize_t pending_len = sbuf_len(env->typeahead_input_buffer);
     const char* pending = sbuf_string(env->typeahead_input_buffer);
@@ -289,14 +270,14 @@ ic_private bool ic_typeahead_ingest_raw_input(const uint8_t* data, size_t length
         return false;
     }
 
-    (void)sbuf_append_n(env->typeahead_pending_raw_bytes, (const char*)data, (ssize_t)length);
+    (void)sbuf_append_bytes(env->typeahead_pending_raw_bytes, data, length);
 
     const ssize_t existing_len = sbuf_len(env->typeahead_input_buffer);
     const char* existing = sbuf_string(env->typeahead_input_buffer);
     if (existing != NULL && existing_len > 0) {
         (void)sbuf_append_n(combined, existing, existing_len);
     }
-    (void)sbuf_append_n(combined, (const char*)data, (ssize_t)length);
+    (void)sbuf_append_bytes(combined, data, length);
 
     const char* combined_data = sbuf_string(combined);
     ssize_t combined_len = sbuf_len(combined);
@@ -340,16 +321,11 @@ ic_public bool ic_enable_typeahead(bool enable) {
 
     bool previous = env->typeahead_enabled;
     env->typeahead_enabled = enable;
-    tty_enable_typeahead_capture_mode(env->tty, enable);
+    tty_enable_typeahead_capture_mode(env->tty, enable && !env->noedit);
     if (enable != previous || !enable) {
         ic_typeahead_clear();
     }
     return previous;
-}
-
-ic_public bool ic_typeahead_is_enabled(void) {
-    ic_env_t* env = ic_get_env();
-    return (env != NULL && env->typeahead_enabled);
 }
 
 ic_public void ic_prepare_terminal_for_command(void) {
@@ -369,16 +345,6 @@ ic_public void ic_recover_terminal(void) {
     (void)ic_typeahead_capture_available_input();
     tty_adopt_external_modes(env->tty);
     tty_enable_typeahead_capture_mode(env->tty, false);
-}
-
-ic_public void ic_set_typeahead_capture_allowed_callback(
-    ic_typeahead_capture_allowed_fun_t* callback, void* arg) {
-    ic_env_t* env = ic_get_env();
-    if (env == NULL) {
-        return;
-    }
-    env->typeahead_capture_allowed_callback = callback;
-    env->typeahead_capture_allowed_arg = arg;
 }
 
 ic_public bool ic_typeahead_capture_available_input(void) {
@@ -414,16 +380,11 @@ static void typeahead_flush_pending_raw(ic_env_t* env) {
         return;
     }
 
-    if (bytes_have_control(raw, raw_len)) {
-        if (tty_replay_typeahead(env->tty, (const uint8_t*)raw, (size_t)raw_len)) {
-            sbuf_clear(env->typeahead_pending_raw_bytes);
-            sbuf_clear(env->typeahead_input_buffer);
-        } else {
-            sbuf_clear(env->typeahead_pending_raw_bytes);
-        }
-    } else {
-        sbuf_clear(env->typeahead_pending_raw_bytes);
+    if (bytes_have_control(raw, raw_len) &&
+        tty_replay_typeahead(env->tty, (const uint8_t*)raw, (size_t)raw_len)) {
+        sbuf_clear(env->typeahead_input_buffer);
     }
+    sbuf_clear(env->typeahead_pending_raw_bytes);
 }
 
 ic_private void ic_typeahead_prepare_for_readline(ic_env_t* env) {
@@ -465,4 +426,17 @@ ic_public void ic_typeahead_clear(void) {
     sbuf_clear(env->typeahead_input_buffer);
     sbuf_clear(env->typeahead_pending_raw_bytes);
     tty_clear_typeahead_replay(env->tty);
+}
+
+ic_public bool ic_typeahead_discard(void) {
+    ic_env_t* env = ic_get_env();
+    if (!typeahead_has_buffers(env)) {
+        return false;
+    }
+    const bool pending = sbuf_len(env->typeahead_input_buffer) > 0 ||
+                         sbuf_len(env->typeahead_pending_raw_bytes) > 0 ||
+                         tty_typeahead_replay_count(env->tty) > 0;
+    const bool pushed = tty_discard_pushback(env->tty);
+    ic_typeahead_clear();
+    return pending || pushed;
 }

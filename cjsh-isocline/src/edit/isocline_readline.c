@@ -28,12 +28,17 @@
   SOFTWARE.
 */
 
-/* ----------------------------------------------------------------------------
-    Readline front-end extracted from the original isocline.c.
------------------------------------------------------------------------------*/
-
+// Strict C11 hides pselect() and the signal mask functions on glibc.
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
-#include <string.h>
+#include <sys/select.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "bbcode.h"
 #include "common.h"
@@ -42,68 +47,116 @@
 #include "env_internal.h"
 #include "isocline.h"
 #include "isocline_typeahead.h"
+#include "keycodes.h"
 #include "stringbuf.h"
 #include "term.h"
 #include "tty.h"
 
-//-------------------------------------------------------------
-// Global variables
-//-------------------------------------------------------------
-
-static bool getline_interrupt = false;
-
-static void restore_heredoc_env(ic_env_t* env, bool singleline_only, char multiline_eol) {
-    if (env == NULL) {
-        return;
+// Ask the shell if the plain read continues. The shell gives a stop event or an interrupt
+// event through ic_push_key_event(), as it does for the editor.
+static ic_readline_disposition_t plain_read_event(ic_env_t* env) {
+    ic_keycode_t event = KEY_NONE;
+    if (env->readline_event_callback != NULL) {
+        env->plain_read_event = &event;
+        env->readline_event_callback(env->readline_event_arg);
+        env->plain_read_event = NULL;
     }
-    env->singleline_only = singleline_only;
-    env->multiline_eol = multiline_eol;
-}
-
-//-------------------------------------------------------------
-// Fallback getline implementation
-//-------------------------------------------------------------
-
-static char* ic_getline(alloc_t* mem) {
-    getline_interrupt = false;
-    stringbuf_t* sb = sbuf_new(mem);
-    int c;
-    int last_char = 0;
-    while (true) {
-        c = fgetc(stdin);
-        if (c == EOF || c == '\n') {
-            last_char = c;
-            break;
-        } else {
-            (void)sbuf_append_char(sb, (char)c);
-        }
-        if (getline_interrupt) {
-            last_char = 0;
-            break;
-        }
+    if (event == IC_KEY_EVENT_STOP) {
+        return IC_READLINE_DISPOSITION_STOP;
     }
-    if (getline_interrupt && sbuf_len(sb) == 0) {
-        sbuf_free(sb);
-        return mem_strdup(mem, IC_READLINE_TOKEN_CTRL_C);
-    }
-    if (last_char == EOF && sbuf_len(sb) == 0) {
-        sbuf_free(sb);
-        return mem_strdup(mem, IC_READLINE_TOKEN_CTRL_D);
-    }
-    return sbuf_free_dup(sb);
-}
-
-static ic_readline_disposition_t classify_disposition_with_fallback(const char* input) {
-    if (input == NULL) {
-        return IC_READLINE_DISPOSITION_ERROR;
-    }
-    if (strcmp(input, IC_READLINE_TOKEN_CTRL_D) == 0) {
-        return IC_READLINE_DISPOSITION_EOF;
-    }
-    if (strcmp(input, IC_READLINE_TOKEN_CTRL_C) == 0) {
+    if (event == IC_KEY_EVENT_INTERRUPT) {
         return IC_READLINE_DISPOSITION_INTERRUPT;
     }
     return IC_READLINE_DISPOSITION_SUBMIT;
+}
+
+// Read a block from a FIFO without a wait. Return -1 when there is no input, or no FIFO.
+// macOS reports the end of a FIFO to pselect() only one time, and a command can take that report.
+// A read still returns 0 then. Commands share the descriptor, so its flags change only here.
+static ssize_t plain_read_fifo(ic_env_t* env) {
+    struct stat status;
+    const int flags = fcntl(STDIN_FILENO, F_GETFL);
+    if (flags < 0 || fstat(STDIN_FILENO, &status) != 0 || !S_ISFIFO(status.st_mode) ||
+        fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) != 0) {
+        return -1;
+    }
+    const ssize_t count = read(STDIN_FILENO, env->plain_input, sizeof(env->plain_input));
+    (void)fcntl(STDIN_FILENO, F_SETFL, flags);
+    return count;
+}
+
+// Wait for input, and read a block of it. The caller blocks all signals. Only pselect() and read()
+// use the WAITING mask, so a signal that comes after the event check ends the wait.
+static ic_readline_disposition_t plain_read_block(ic_env_t* env, const sigset_t* waiting) {
+    const ic_readline_disposition_t disposition = plain_read_event(env);
+    if (disposition != IC_READLINE_DISPOSITION_SUBMIT) {
+        return disposition;
+    }
+    ssize_t count = plain_read_fifo(env);
+    bool ended = (count == 0);
+    if (count < 0) {
+        fd_set input;
+        FD_ZERO(&input);
+        FD_SET(STDIN_FILENO, &input);
+        if (pselect(STDIN_FILENO + 1, &input, NULL, NULL, NULL, waiting) < 0 && errno == EINTR) {
+            return IC_READLINE_DISPOSITION_SUBMIT;
+        }
+        // Another process can take the input after the wait. A signal must end the read then.
+        sigset_t blocked;
+        (void)pthread_sigmask(SIG_SETMASK, waiting, &blocked);
+        count = read(STDIN_FILENO, env->plain_input, sizeof(env->plain_input));
+        ended = (count == 0 || (count < 0 && errno != EINTR));
+        (void)pthread_sigmask(SIG_SETMASK, &blocked, NULL);
+    }
+    env->plain_input_next = 0;
+    env->plain_input_length = (count > 0 ? count : 0);
+    return ended ? IC_READLINE_DISPOSITION_EOF : IC_READLINE_DISPOSITION_SUBMIT;
+}
+
+// Read one line without the editor. The result is the line, the token of an interrupt or
+// of the end of the input, or NULL.
+static char* ic_getline(ic_env_t* env, ic_readline_disposition_t* disposition) {
+    stringbuf_t* sb = sbuf_new(env->mem);
+    sigset_t blocked;
+    sigset_t previous;
+    (void)sigfillset(&blocked);
+    (void)pthread_sigmask(SIG_SETMASK, &blocked, &previous);
+    // The event callback prints job notices. Hold SIGCHLD, so that no notice splits the line.
+    sigset_t waiting = previous;
+    (void)sigaddset(&waiting, SIGCHLD);
+    // The shell can hold an event that came before this read, as it can for the editor.
+    *disposition = plain_read_event(env);
+    while (*disposition == IC_READLINE_DISPOSITION_SUBMIT) {
+        if (env->plain_input_next == env->plain_input_length) {
+            *disposition = plain_read_block(env, &waiting);
+            continue;
+        }
+        const char c = env->plain_input[env->plain_input_next++];
+        if (c == '\n') {
+            break;
+        }
+        (void)sbuf_append_char(sb, c);
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    // The end of the input submits a partial line. It is not permanent on a terminal, so the
+    // next read asks again.
+    if (*disposition == IC_READLINE_DISPOSITION_EOF && sbuf_len(sb) > 0) {
+        *disposition = IC_READLINE_DISPOSITION_SUBMIT;
+    }
+    if (*disposition == IC_READLINE_DISPOSITION_SUBMIT) {
+        char* line = sbuf_free_dup(sb);
+        if (line == NULL) {
+            *disposition = IC_READLINE_DISPOSITION_ERROR;
+        }
+        return line;
+    }
+    sbuf_free(sb);
+    if (*disposition == IC_READLINE_DISPOSITION_STOP) {
+        return NULL;
+    }
+    return mem_strdup(env->mem, *disposition == IC_READLINE_DISPOSITION_EOF
+                                    ? IC_READLINE_TOKEN_CTRL_D
+                                    : IC_READLINE_TOKEN_CTRL_C);
 }
 
 static ic_readline_result_t ic_readline_with_status_impl(const char* prompt_text,
@@ -168,11 +221,61 @@ static ic_readline_result_t ic_readline_with_status_impl(const char* prompt_text
         }
         term_write(env->term, env->prompt_marker);
         ic_term_mark_input_start(env);
+        term_flush(env->term);
         term_end_raw(env->term, false);
     }
 
-    result.input = ic_getline(env->mem);
-    result.disposition = classify_disposition_with_fallback(result.input);
+    result.input = ic_getline(env, &result.disposition);
+    // The editor asks the shell if a command is complete, and adds a line when it is not.
+    // Without the editor, read the next lines here. The continuation marker is their prompt.
+    while (env->continuation_check_callback != NULL &&
+           result.disposition == IC_READLINE_DISPOSITION_SUBMIT &&
+           !env->continuation_check_callback(result.input, env->continuation_check_arg)) {
+        if (env->tty != NULL && env->term != NULL) {
+            term_start_raw(env->term);
+            term_write(env->term,
+                       env->cprompt_marker != NULL ? env->cprompt_marker : env->prompt_marker);
+            term_flush(env->term);
+            term_end_raw(env->term, false);
+        }
+        ic_readline_disposition_t next_disposition;
+        char* next = ic_getline(env, &next_disposition);
+        if (next_disposition == IC_READLINE_DISPOSITION_INTERRUPT ||
+            next_disposition == IC_READLINE_DISPOSITION_STOP) {
+            // An interrupt or a stop drops the incomplete command.
+            mem_free(env->mem, result.input);
+            result.input = next;
+            result.disposition = next_disposition;
+            break;
+        }
+        if (next_disposition != IC_READLINE_DISPOSITION_SUBMIT) {
+            // The input ended. The shell reports the incomplete command.
+            mem_free(env->mem, next);
+            break;
+        }
+        stringbuf_t* joined = sbuf_new(env->mem);
+        if (joined == NULL) {
+            mem_free(env->mem, next);
+            break;
+        }
+        (void)sbuf_append(joined, result.input);
+        (void)sbuf_append_char(joined, '\n');
+        (void)sbuf_append(joined, next);
+        mem_free(env->mem, result.input);
+        mem_free(env->mem, next);
+        result.input = sbuf_free_dup(joined);
+        if (result.input == NULL) {
+            result.disposition = IC_READLINE_DISPOSITION_ERROR;
+        }
+    }
+    if (result.disposition == IC_READLINE_DISPOSITION_INTERRUPT && env->tty != NULL &&
+        env->term != NULL) {
+        // The terminal shows the interrupt character and stays on the line of the prompt.
+        term_start_raw(env->term);
+        term_write(env->term, "\n");
+        term_flush(env->term);
+        term_end_raw(env->term, false);
+    }
     result.cursor_pos = (result.input == NULL ? 0 : to_size_t(ic_strlen(result.input)));
     if (result.disposition != IC_READLINE_DISPOSITION_SUBMIT) {
         ic_term_abort_input_region(env);
@@ -180,28 +283,6 @@ static ic_readline_result_t ic_readline_with_status_impl(const char* prompt_text
     env->last_readline_disposition = result.disposition;
     result.tty_lost = (env->tty != NULL && tty_lost_terminal(env->tty));
     return result;
-}
-
-//-------------------------------------------------------------
-// Public API
-//-------------------------------------------------------------
-
-ic_public const char* ic_readline_disposition_name(ic_readline_disposition_t disposition) {
-    switch (disposition) {
-        case IC_READLINE_DISPOSITION_SUBMIT:
-            return "submit";
-        case IC_READLINE_DISPOSITION_INTERRUPT:
-            return "interrupt";
-        case IC_READLINE_DISPOSITION_EOF:
-            return "eof";
-        case IC_READLINE_DISPOSITION_STOP:
-            return "stop";
-        case IC_READLINE_DISPOSITION_IDLE:
-            return "idle";
-        case IC_READLINE_DISPOSITION_ERROR:
-        default:
-            return "error";
-    }
 }
 
 ic_public ic_readline_result_t ic_readline_with_status(const char* prompt_text,
@@ -216,29 +297,6 @@ ic_public ic_readline_result_t ic_readline_with_status_at_cursor(const char* pro
                                                                  size_t initial_cursor_pos) {
     return ic_readline_with_status_impl(prompt_text, inline_right_text, initial_input,
                                         initial_cursor_pos, true);
-}
-
-ic_public char* ic_readline(const char* prompt_text, const char* inline_right_text,
-                            const char* initial_input) {
-    ic_readline_result_t result =
-        ic_readline_with_status_impl(prompt_text, inline_right_text, initial_input, 0, false);
-    return result.input;
-}
-
-ic_public bool ic_async_stop(void) {
-    ic_env_t* env = ic_get_env();
-    if (env == NULL) {
-        return false;
-    }
-    if (env->tty == NULL) {
-        return false;
-    }
-    return tty_async_stop(env->tty);
-}
-
-ic_public bool ic_async_interrupt_getline(void) {
-    getline_interrupt = true;
-    return true;
 }
 
 ic_public void ic_print_prompt(const char* prompt_text, bool continuation_line) {
@@ -262,7 +320,7 @@ ic_public void ic_print_prompt(const char* prompt_text, bool continuation_line) 
 
     bbcode_print(env->bbcode, (continuation_line ? env->cprompt_marker : env->prompt_marker));
 
-    bbcode_style_close(env->bbcode, NULL);
+    bbcode_style_close(env->bbcode);
     ic_term_mark_input_start(env);
     term_flush(env->term);
 }
@@ -285,93 +343,8 @@ ic_public char* ic_readline_ex(const char* prompt_text, ic_completer_fun_t* comp
     if (highlighter != NULL) {
         ic_set_default_highlighter(highlighter, highlighter_arg);
     }
-    char* res = ic_readline(prompt_text, NULL, "");
+    char* res = ic_readline_with_status_impl(prompt_text, NULL, "", 0, false).input;
     ic_set_default_completer(prev_completer, prev_completer_arg);
     ic_set_default_highlighter(prev_highlighter, prev_highlighter_arg);
     return res;
-}
-
-ic_public char* ic_read_heredoc(const char* delimiter, bool strip_tabs) {
-    ic_env_t* env = ic_get_env();
-    if (env == NULL || delimiter == NULL) {
-        return NULL;
-    }
-
-    const bool prev_singleline_only = env->singleline_only;
-    const char prev_multiline_eol = env->multiline_eol;
-
-    env->singleline_only = true;
-    env->multiline_eol = 0;
-
-    stringbuf_t* content = sbuf_new(env->mem);
-    if (content == NULL) {
-        restore_heredoc_env(env, prev_singleline_only, prev_multiline_eol);
-        return NULL;
-    }
-
-    size_t line_number = 1;
-    const size_t delimiter_len = strlen(delimiter);
-    char* result = NULL;
-
-    // Read lines until we encounter the delimiter
-    while (true) {
-        // Build prompt with line number for heredoc lines
-        char prompt[32];
-        (void)snprintf(prompt, sizeof(prompt), "%3zu > ", line_number);
-
-        char* line = ic_readline(prompt, NULL, NULL);
-
-        // Check for cancellation (Ctrl-C or Ctrl-D)
-        if (line == NULL || strcmp(line, IC_READLINE_TOKEN_CTRL_C) == 0 ||
-            strcmp(line, IC_READLINE_TOKEN_CTRL_D) == 0) {
-            if (line != NULL) {
-                ic_free(line);
-            }
-            sbuf_free(content);
-            restore_heredoc_env(env, prev_singleline_only, prev_multiline_eol);
-            return NULL;
-        }
-
-        // Check if this line is the delimiter
-        const char* check_line = line;
-
-        // If strip_tabs is enabled (<<- syntax), skip leading tabs
-        if (strip_tabs) {
-            while (*check_line == '\t') {
-                check_line++;
-            }
-        }
-
-        // Trim trailing whitespace from delimiter check
-        size_t len = strlen(check_line);
-        while (len > 0 && (check_line[len - 1] == ' ' || check_line[len - 1] == '\t' ||
-                           check_line[len - 1] == '\r' || check_line[len - 1] == '\n')) {
-            len--;
-        }
-
-        // Check if trimmed line matches delimiter
-        if (len == delimiter_len && strncmp(check_line, delimiter, len) == 0) {
-            // Found delimiter, we're done
-            ic_free(line);
-            break;
-        }
-
-        // Not the delimiter, add line to content
-        // If strip_tabs, use the tab-stripped version
-        if (strip_tabs) {
-            (void)sbuf_append(content, check_line);
-        } else {
-            (void)sbuf_append(content, line);
-        }
-        (void)sbuf_append_char(content, '\n');
-
-        ic_free(line);
-        line_number++;
-    }
-
-    result = sbuf_free_dup(content);
-
-    restore_heredoc_env(env, prev_singleline_only, prev_multiline_eol);
-
-    return result;
 }

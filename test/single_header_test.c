@@ -15,12 +15,9 @@ int main(int argc, char** argv) {
     CHECK(argc == 2);
     CHECK(freopen(argv[1], "r", stdin) != NULL);
 
-    const char* copy = ic_strdup("single header");
-    CHECK(copy != NULL && strcmp(copy, "single header") == 0);
-    ic_free((void*)copy);
     CHECK(ic_next_char("\xC3\xA9x", 0) == 2);
-    CHECK(ic_prev_char("\xC3\xA9x", 2) == 0);
-    CHECK(ic_char_is_digit("7", 1));
+    CHECK(ic_char_is_white(" ", 1));
+    CHECK(!ic_char_is_white("7", 1));
 
     ic_keycode_t key = 0;
     ic_key_action_t action = IC_KEY_ACTION_NONE;
@@ -32,18 +29,14 @@ int main(int argc, char** argv) {
     CHECK(ic_set_key_binding_profile("emacs"));
 
     CHECK(ic_add_abbreviation("abbr", "expanded"));
-    CHECK(ic_remove_abbreviation("abbr"));
-    CHECK(!ic_remove_abbreviation("abbr"));
 
     ic_enable_typeahead(true);
-    CHECK(ic_typeahead_is_enabled());
     ic_typeahead_clear();
-    ic_enable_typeahead(false);
-    CHECK(!ic_typeahead_is_enabled());
+    CHECK(ic_enable_typeahead(false));
+    CHECK(!ic_enable_typeahead(false));
 
     ic_set_history(NULL, 10);
     ic_history_add("single header");
-    ic_history_remove_last();
     ic_history_clear();
 
     ic_readline_result_t result = ic_readline_with_status(NULL, NULL, NULL);
@@ -52,9 +45,10 @@ int main(int argc, char** argv) {
     CHECK(result.cursor_pos == strlen(result.input));
     ic_free(result.input);
 
-    char* line = ic_readline(NULL, NULL, NULL);
-    CHECK(line != NULL && strcmp(line, "another line") == 0);
-    ic_free(line);
+    result = ic_readline_with_status(NULL, NULL, NULL);
+    CHECK(result.disposition == IC_READLINE_DISPOSITION_SUBMIT);
+    CHECK(result.input != NULL && strcmp(result.input, "another line") == 0);
+    ic_free(result.input);
 
     result = ic_readline_with_status(NULL, NULL, NULL);
     CHECK(result.disposition == IC_READLINE_DISPOSITION_EOF);

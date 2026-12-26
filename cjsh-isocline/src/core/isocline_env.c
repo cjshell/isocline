@@ -28,11 +28,6 @@
   SOFTWARE.
 */
 
-/* ----------------------------------------------------------------------------
-    Environment lifecycle management extracted from the original isocline.c.
------------------------------------------------------------------------------*/
-
-#include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,10 +45,6 @@
 #include "term.h"
 #include "tty.h"
 #include "unicode.h"
-
-//-------------------------------------------------------------
-// Prompt helpers shared with other modules
-//-------------------------------------------------------------
 
 static const char* ic_default_history_search_prompt = "history search: ";
 static const char* ic_default_command_palette_prompt = "command palette: ";
@@ -87,9 +78,6 @@ ic_private bool ic_env_apply_line_wrap_marker(ic_env_t* env, const char* marker)
 
 ic_private void ic_env_apply_prompt_markers(ic_env_t* env, const char* prompt_marker,
                                             const char* continuation_prompt_marker) {
-    if (env == NULL) {
-        return;
-    }
     if (prompt_marker == NULL) {
         prompt_marker = "> ";
     }
@@ -103,9 +91,6 @@ ic_private void ic_env_apply_prompt_markers(ic_env_t* env, const char* prompt_ma
 }
 
 ic_private void ic_env_apply_history_search_prompt(ic_env_t* env, const char* prompt_text) {
-    if (env == NULL) {
-        return;
-    }
     if (prompt_text == NULL) {
         prompt_text = ic_default_history_search_prompt;
     }
@@ -114,9 +99,6 @@ ic_private void ic_env_apply_history_search_prompt(ic_env_t* env, const char* pr
 }
 
 ic_private void ic_env_apply_command_palette_prompt(ic_env_t* env, const char* prompt_text) {
-    if (env == NULL) {
-        return;
-    }
     if (prompt_text == NULL) {
         prompt_text = ic_default_command_palette_prompt;
     }
@@ -151,31 +133,15 @@ ic_private void ic_emit_continuation_indent(ic_env_t* env, const char* prompt_te
     }
 }
 
-//-------------------------------------------------------------
-// Environment allocation & teardown
-//-------------------------------------------------------------
+static void ic_env_free(ic_env_t* env);
 
-static void ic_atexit(void);
-
-static ic_env_t* ic_env_create(ic_malloc_fun_t* _malloc, ic_realloc_fun_t* _realloc,
-                               ic_free_fun_t* _free) {
-    if (_malloc == NULL) {
-        _malloc = &malloc;
-    }
-    if (_realloc == NULL) {
-        _realloc = &realloc;
-    }
-    if (_free == NULL) {
-        _free = &free;
-    }
-    // allocate allocator wrapper
-    alloc_t* mem = (alloc_t*)_malloc(sizeof(alloc_t));
+static ic_env_t* ic_env_create(void) {
+    const alloc_t allocator = ic_default_allocator();
+    alloc_t* mem = allocator.malloc(sizeof(*mem));
     if (mem == NULL) {
         return NULL;
     }
-    mem->malloc = _malloc;
-    mem->realloc = _realloc;
-    mem->free = _free;
+    *mem = allocator;
 
     ic_env_t* env = mem_zalloc_tp(mem, ic_env_t);
     if (env == NULL) {
@@ -186,27 +152,32 @@ static ic_env_t* ic_env_create(ic_malloc_fun_t* _malloc, ic_realloc_fun_t* _real
 
     env->tty = tty_new(env->mem, -1);
     env->term = term_new(env->mem, env->tty, false, false, -1);
-    // bracketed paste enabled when starting an interactive editor session
     env->history = history_new(env->mem);
     env->completions = completions_new(env->mem);
     env->bbcode = bbcode_new(env->mem, env->term);
     env->typeahead_input_buffer = sbuf_new(env->mem);
     env->typeahead_pending_raw_bytes = sbuf_new(env->mem);
+    if (env->term == NULL || env->history == NULL || env->completions == NULL ||
+        env->bbcode == NULL || env->typeahead_input_buffer == NULL ||
+        env->typeahead_pending_raw_bytes == NULL) {
+        ic_env_free(env);
+        return NULL;
+    }
 
-    // Set default enabled features
     env->hint_delay = 0;                        // hint delay (0)
     env->idle_timeout = 0;                      // idle timeout disabled
     env->spell_correct = true;                  // completion spell fixing
     env->spell_correct_on_enter = false;        // enter-submit spell correction
     env->show_line_numbers = true;              // line numbers
+    env->show_scrollbars = true;                // input and menu scrollbars
     env->relative_line_numbers = false;         // absolute numbering by default
     env->highlight_current_line_number = true;  // highlight current line number by default
     env->allow_line_numbers_with_continuation_prompt = false;  // keep legacy suppression by default
     env->replace_prompt_line_with_line_number = false;  // keep final prompt line visible by default
     (void)ic_env_apply_line_wrap_marker(env, NULL);     // default soft-wrap indicator
-    env->complete_nopreview = false;               // completion preview (inverted: false = enabled)
-    env->completion_auto_menu = false;             // keep automatic completion menus opt-in
-    env->completion_click_accept_enabled = false;  // keep click-to-accept off by default
+    env->completion_preview_lines = 0;
+    env->completion_auto_menu = false;                  // keep automatic completion menus opt-in
+    env->completion_click_accept_enabled = false;       // keep click-to-accept off by default
     env->menu_highlight_mode = IC_MENU_HIGHLIGHT_NONE;  // keep menu items unhighlighted by default
     env->no_hint = false;                               // hint (inverted: false = enabled)
     env->complete_autotab = false;                      // auto tab (disabled by default)
@@ -216,13 +187,17 @@ static ic_env_t* ic_env_create(ic_malloc_fun_t* _malloc, ic_realloc_fun_t* _real
     env->retain_multiline_continuation = false;  // remove "\\" when Enter continues by default
     env->multiline_start_line_count = 1;         // preallocated prompt lines when multiline is on
     env->multiline_max_line_count = 15;          // visible input rows before viewport scrolling
-    env->multiline_bottom_line_count = 3;        // row margin around the cursor or menu selection
-    env->completion_menu_max_line_count = 15;    // visible content rows before scrolling
+    env->multiline_expand_on_submit = true;
+    env->multiline_bottom_line_count = 3;      // row margin around the cursor or menu selection
+    env->completion_menu_max_line_count = 15;  // visible content rows before scrolling
     env->history_menu_max_line_count = 15;
+    env->history_preview_lines = 0;
+    env->history_tag_expansion = true;
     env->command_palette_max_line_count = 15;
     env->custom_menu_max_line_count = 15;
     env->last_readline_disposition = IC_READLINE_DISPOSITION_ERROR;
     env->status_hint_mode = IC_STATUS_HINT_NORMAL;  // default to legacy behavior
+    env->status_line_under_menu = false;
     env->mouse_reporting_mode =
         IC_MOUSE_CLICKING_MENU_ONLY;  // capture only inside menus by default
     env->history_search_sort = IC_HISTORY_SEARCH_SORT_RECENT;  // newest history entries first
@@ -237,11 +212,8 @@ static ic_env_t* ic_env_create(ic_malloc_fun_t* _malloc, ic_realloc_fun_t* _real
     env->terminal_region_marking_enabled = false;  // callers opt in to OSC 133 shell integration
     env->terminal_region_state = 0;
 
-    if (env->tty == NULL || env->term == NULL || env->completions == NULL || env->history == NULL ||
-        env->bbcode == NULL || env->typeahead_input_buffer == NULL ||
-        env->typeahead_pending_raw_bytes == NULL || !term_is_interactive(env->term)) {
-        env->noedit = true;
-    }
+    // The standard input can be something other than a terminal.
+    env->noedit = env->tty == NULL || !term_is_interactive(env->term);
     env->multiline_eol = '\\';
 
     bbcode_style_def(env->bbcode, "ic-prompt", "ansi-white");
@@ -321,6 +293,7 @@ static void ic_env_free(ic_env_t* env) {
     mem_free(env->mem, env->auto_braces);
     mem_free(env->mem, (void*)env->initial_input);
     mem_free(env->mem, env->key_bindings);
+    mem_free(env->mem, env->vi_yank_buffer);
     mem_free(env->mem, env->whitespace_marker);
     env->prompt_marker = NULL;
 
@@ -328,10 +301,6 @@ static void ic_env_free(ic_env_t* env) {
     mem_free(mem, env);
     mem_free(mem, mem);
 }
-
-//-------------------------------------------------------------
-// Global environment accessors
-//-------------------------------------------------------------
 
 static ic_env_t* rpenv = NULL;
 static bool ic_default_abbreviations_initialized = false;
@@ -349,7 +318,7 @@ static void ic_atexit(void) {
 
 ic_private ic_env_t* ic_get_env(void) {
     if (rpenv == NULL) {
-        rpenv = ic_env_create(NULL, NULL, NULL);
+        rpenv = ic_env_create();
         if (rpenv != NULL) {
             (void)atexit(&ic_atexit);
         }
@@ -360,20 +329,6 @@ ic_private ic_env_t* ic_get_env(void) {
         (void)ic_add_abbreviation("unabbr", "unabbreviate");
     }
     return rpenv;
-}
-
-ic_public void ic_init_custom_malloc(ic_malloc_fun_t* _malloc, ic_realloc_fun_t* _realloc,
-                                     ic_free_fun_t* _free) {
-    assert(rpenv == NULL);
-    if (rpenv != NULL) {
-        ic_env_free(rpenv);
-        rpenv = ic_env_create(_malloc, _realloc, _free);
-    } else {
-        rpenv = ic_env_create(_malloc, _realloc, _free);
-        if (rpenv != NULL) {
-            (void)atexit(&ic_atexit);
-        }
-    }
 }
 
 ic_private const char* ic_env_get_match_braces(ic_env_t* env) {
@@ -394,9 +349,6 @@ ic_private const char* ic_env_get_whitespace_marker(ic_env_t* env) {
 
 ic_private void ic_env_set_initial_input(ic_env_t* env, const char* initial_input,
                                          size_t cursor_pos, bool cursor_pos_set) {
-    if (env == NULL) {
-        return;
-    }
     mem_free(env->mem, (void*)env->initial_input);
     env->initial_input = NULL;
     if (initial_input != NULL) {
@@ -407,9 +359,6 @@ ic_private void ic_env_set_initial_input(ic_env_t* env, const char* initial_inpu
 }
 
 ic_private void ic_env_clear_initial_input(ic_env_t* env) {
-    if (env == NULL) {
-        return;
-    }
     mem_free(env->mem, (void*)env->initial_input);
     env->initial_input = NULL;
     env->initial_cursor_pos = 0;

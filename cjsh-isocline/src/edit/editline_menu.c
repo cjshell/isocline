@@ -28,25 +28,8 @@
 
 /* Shared helpers for editline menus. This file is included in editline.c. */
 
-typedef struct edit_menu_scrollbar_s {
-    ssize_t first_row;  // relative to the extra content, including wrapped headers
-    ssize_t column;
-    ssize_t rows;
-    ssize_t thumb_row;
-    ssize_t thumb_rows;
-    ssize_t display_count;
-    ssize_t max_scroll;
-    bool pressed;
-    bool dragging;
-    bool discard_release;
-    bool motion_reporting_added;
-    ssize_t drag_top;  // absolute terminal row, retained when the pointer leaves the menu
-    ssize_t drag_grab;
-    ssize_t drag_last_row;
-} edit_menu_scrollbar_t;
-
 typedef struct edit_menu_session_s {
-    edit_menu_scrollbar_t scrollbar;
+    edit_scrollbar_t scrollbar;
     bool maximized;  // temporary for this invocation, never changes configured limits
     const char* prompt_text;
     const char* inline_right_text;
@@ -76,7 +59,12 @@ static ssize_t edit_menu_content_width(ic_env_t* env) {
     return (width > 0 ? width : 1);
 }
 
-static void edit_menu_scrollbar_release(ic_env_t* env, editor_t* eb, edit_menu_scrollbar_t* bar) {
+static ssize_t edit_menu_text_rows(stringbuf_t* text, ssize_t width, ssize_t marker_width) {
+    return sbuf_for_each_row(text, width, 0, 0, marker_width, NULL, NULL, NULL) -
+           (sbuf_ends_with_newline(text) ? 1 : 0);
+}
+
+static void edit_scrollbar_release(ic_env_t* env, editor_t* eb, edit_scrollbar_t* bar) {
     if (bar->motion_reporting_added) {
         term_write(env->term, "\x1b[?1002l");
         if (eb->mouse_capture_depth > 0) {
@@ -84,6 +72,10 @@ static void edit_menu_scrollbar_release(ic_env_t* env, editor_t* eb, edit_menu_s
         }
         term_flush(env->term);
         bar->motion_reporting_added = false;
+    }
+    if (bar->focus_reporting_added) {
+        edit_set_mouse_focus_reporting(env, eb, false);
+        bar->focus_reporting_added = false;
     }
     if (bar->pressed) {
         eb->mouse_left_button_down = false;
@@ -181,10 +173,6 @@ static bool edit_menu_mouse_prepare_key(ic_env_t* env, editor_t* eb, code_t key,
 static void edit_menu_mouse_finish(ic_env_t* env, editor_t* eb, bool want_scroll,
                                    bool* scroll_enabled, bool* suspended,
                                    bool* focus_reporting_added) {
-    if (scroll_enabled == NULL || suspended == NULL || focus_reporting_added == NULL) {
-        return;
-    }
-
     edit_menu_mouse_resume(env, eb, want_scroll, scroll_enabled, suspended);
     edit_disable_menu_mouse_scroll(env, *scroll_enabled);
     *scroll_enabled = false;
@@ -198,13 +186,26 @@ static const char* edit_menu_tag_style(bool selected) {
     return selected ? "ic-menu-selected-secondary" : "ic-diminish";
 }
 
-static void edit_menu_append_tag_text(stringbuf_t* sb, bool selected, const char* text) {
-    if (sb == NULL || text == NULL || text[0] == '\0') {
+static void edit_menu_append_escaped_n(stringbuf_t* sb, const char* text, ssize_t len) {
+    if (sb == NULL || text == NULL || len <= 0) {
         return;
     }
-    (void)sbuf_appendf(sb, "[%s]", edit_menu_tag_style(selected));
-    (void)sbuf_append(sb, text);
-    (void)sbuf_append(sb, "[/]");
+
+    ssize_t segment_start = 0;
+    for (ssize_t i = 0; i < len; ++i) {
+        if (text[i] != '[' && text[i] != '\\') {
+            continue;
+        }
+        if (i > segment_start) {
+            (void)sbuf_append_n(sb, text + segment_start, i - segment_start);
+        }
+        (void)sbuf_append_char(sb, '\\');
+        (void)sbuf_append_char(sb, text[i]);
+        segment_start = i + 1;
+    }
+    if (segment_start < len) {
+        (void)sbuf_append_n(sb, text + segment_start, len - segment_start);
+    }
 }
 
 static void edit_menu_append_tag_text_n(stringbuf_t* sb, bool selected, const char* text,
@@ -213,8 +214,12 @@ static void edit_menu_append_tag_text_n(stringbuf_t* sb, bool selected, const ch
         return;
     }
     (void)sbuf_appendf(sb, "[%s]", edit_menu_tag_style(selected));
-    (void)sbuf_append_n(sb, text, len);
+    edit_menu_append_escaped_n(sb, text, len);
     (void)sbuf_append(sb, "[/]");
+}
+
+static void edit_menu_append_tag_text(stringbuf_t* sb, bool selected, const char* text) {
+    edit_menu_append_tag_text_n(sb, selected, text, ic_strlen(text));
 }
 
 static bool edit_menu_should_syntax_highlight_item_ex(const ic_env_t* env, bool selected,
@@ -322,28 +327,6 @@ static bool edit_menu_append_attr_open(stringbuf_t* sb, attr_t attr) {
     return true;
 }
 
-static void edit_menu_append_escaped_n(stringbuf_t* sb, const char* text, ssize_t len) {
-    if (sb == NULL || text == NULL || len <= 0) {
-        return;
-    }
-
-    ssize_t segment_start = 0;
-    for (ssize_t i = 0; i < len; ++i) {
-        if (text[i] != '[' && text[i] != '\\') {
-            continue;
-        }
-        if (i > segment_start) {
-            (void)sbuf_append_n(sb, text + segment_start, i - segment_start);
-        }
-        (void)sbuf_append_char(sb, '\\');
-        (void)sbuf_append_char(sb, text[i]);
-        segment_start = i + 1;
-    }
-    if (segment_start < len) {
-        (void)sbuf_append_n(sb, text + segment_start, len - segment_start);
-    }
-}
-
 static bool edit_menu_is_line_break_at(const char* text, ssize_t len, ssize_t pos,
                                        ssize_t* advance);
 
@@ -434,9 +417,6 @@ static void edit_menu_append_attr_slice(stringbuf_t* sb, const char* text, ssize
 
 static char* edit_menu_plain_text(alloc_t* mem, bbcode_t* bbcode, const char* text, ssize_t len,
                                   bool parse_bbcode) {
-    if (mem == NULL || text == NULL) {
-        return NULL;
-    }
     if (len < 0) {
         len = ic_strlen(text);
     }
@@ -484,6 +464,59 @@ static bool edit_menu_is_line_break_at(const char* text, ssize_t len, ssize_t po
     return false;
 }
 
+// Highlight `text` (len bytes, zero-terminated) with the visible range [start, end), and
+// remember the result for the menu session. Returns NULL when no editor or memory exists.
+static const attr_t* edit_menu_cached_highlight(ic_env_t* env, const char* text, ssize_t len,
+                                                ssize_t start, ssize_t end) {
+    editor_t* eb = env->current_editor;
+    // Long texts bypass the cache: 128 copies of a large input would use too much memory.
+    if (eb == NULL || text == NULL || len <= 0 || len > 4096) {
+        return NULL;
+    }
+    for (ssize_t i = 0; i < eb->highlight_cache_count; i++) {
+        const edit_highlight_cache_entry_t* entry = &eb->highlight_cache[i];
+        if (entry->len == len && entry->start == start && entry->end == end &&
+            memcmp(entry->text, text, (size_t)len) == 0) {
+            return entry->attrs;
+        }
+    }
+    if (eb->highlight_cache == NULL) {
+        eb->highlight_cache =
+            mem_zalloc_tp_n(eb->mem, edit_highlight_cache_entry_t, EDIT_HIGHLIGHT_CACHE_MAX);
+        if (eb->highlight_cache == NULL) {
+            return NULL;
+        }
+    }
+    if (eb->highlight_cache_count >= EDIT_HIGHLIGHT_CACHE_MAX) {
+        edit_highlight_cache_clear(eb);
+    }
+    attrbuf_t* attrs = attrbuf_new(env->mem);
+    char* copy = mem_strndup(eb->mem, text, len);
+    attr_t* stored = mem_malloc_tp_n(eb->mem, attr_t, len);
+    const attr_t* attr_data = NULL;
+    if (attrs != NULL && copy != NULL && stored != NULL) {
+        highlight(env->mem, env->bbcode, text, attrs, env->highlighter, env->highlighter_arg, start,
+                  end);
+        attr_data = attrbuf_attrs(attrs, len);
+    }
+    if (attr_data == NULL) {
+        attrbuf_free(attrs);
+        mem_free(eb->mem, copy);
+        mem_free(eb->mem, stored);
+        return NULL;
+    }
+    // attr_data points into attrs: copy before the buffer is freed.
+    memcpy(stored, attr_data, (size_t)len * sizeof(attr_t));
+    attrbuf_free(attrs);
+    edit_highlight_cache_entry_t* entry = &eb->highlight_cache[eb->highlight_cache_count++];
+    entry->text = copy;
+    entry->len = len;
+    entry->start = start;
+    entry->end = end;
+    entry->attrs = stored;
+    return stored;
+}
+
 static void edit_menu_append_syntax_highlighted_plain(ic_env_t* env, stringbuf_t* sb,
                                                       const char* text, ssize_t len,
                                                       ssize_t match_pos, ssize_t match_len,
@@ -493,12 +526,18 @@ static void edit_menu_append_syntax_highlighted_plain(ic_env_t* env, stringbuf_t
         return;
     }
 
+    const attr_t* cached = edit_menu_cached_highlight(env, text, len, 0, -1);
+    if (cached != NULL) {
+        edit_menu_append_attr_slice(sb, text, len, cached, 0, len, match_pos, match_len, selected,
+                                    highlight_match, newline_indent);
+        return;
+    }
     attrbuf_t* attrs = attrbuf_new(env->mem);
     if (attrs == NULL) {
         edit_menu_append_escaped_n(sb, text, len);
         return;
     }
-    highlight(env->mem, env->bbcode, text, attrs, env->highlighter, env->highlighter_arg);
+    highlight(env->mem, env->bbcode, text, attrs, env->highlighter, env->highlighter_arg, 0, -1);
     const attr_t* attr_data = attrbuf_attrs(attrs, len);
     if (attr_data == NULL) {
         attrbuf_free(attrs);
@@ -598,8 +637,13 @@ static bool edit_menu_append_completion_syntax_highlighted_text(
 
     const ssize_t accepted_len = sbuf_len(accepted);
     const char* accepted_text = sbuf_string(accepted);
-    highlight(env->mem, env->bbcode, accepted_text, attrs, env->highlighter, env->highlighter_arg);
-    const attr_t* attr_data = attrbuf_attrs(attrs, accepted_len);
+    const attr_t* attr_data = edit_menu_cached_highlight(env, accepted_text, accepted_len,
+                                                         attr_start, attr_start + plain_len);
+    if (attr_data == NULL) {
+        highlight(env->mem, env->bbcode, accepted_text, attrs, env->highlighter,
+                  env->highlighter_arg, attr_start, attr_start + plain_len);
+        attr_data = attrbuf_attrs(attrs, accepted_len);
+    }
     if (attr_data != NULL) {
         edit_menu_append_attr_slice(sb, plain, plain_len, attr_data, attr_start, accepted_len,
                                     match_pos, match_len, selected, highlight_match,
@@ -624,6 +668,8 @@ static edit_menu_session_t edit_menu_begin(ic_env_t* env, editor_t* eb, const ch
 
     editor_undo_capture(eb);
     eb->disable_undo = true;
+    eb->main_key_dispatch = false;  // the menu owns its redraws
+    edit_highlight_cache_clear(eb);
     session.old_hint = ic_enable_hint(false);
     session.old_highlight = ic_enable_highlight(true);
     (void)ic_enable_highlight(session.old_highlight);
@@ -635,17 +681,9 @@ static edit_menu_session_t edit_menu_begin(ic_env_t* env, editor_t* eb, const ch
     session.prompt_prefix_lines = eb->prompt_prefix_lines;
     session.line_number_column_width = eb->line_number_column_width;
     session.inline_right_width = eb->inline_right_width;
-    session.prompt_prefix_hidden = (eb->prompt_prefix_lines > 0);
-    if (session.prompt_prefix_hidden) {
-        edit_clear_with_prompt_prefix(env, eb, eb->prompt_prefix_lines);
+    if (eb->prompt_prefix_lines > 0) {
         eb->prompt_prefix_lines = 0;
         eb->prompt_begins_with_newline = false;
-        eb->cur_rows = 1;
-        eb->input_rows = 1;
-        eb->cur_row = 0;
-        eb->view_first_row = 0;
-        eb->view_rows = 1;
-        eb->view_input_rows = 1;
     }
     eb->force_prompt_text_visible = true;
     eb->replace_prompt_line_with_number = false;
@@ -659,27 +697,36 @@ static edit_menu_session_t edit_menu_begin(ic_env_t* env, editor_t* eb, const ch
     return session;
 }
 
+static void edit_menu_refresh(ic_env_t* env, editor_t* eb, edit_menu_session_t* session) {
+    if (session->prompt_prefix_lines <= 0 || session->prompt_prefix_hidden) {
+        edit_refresh(env, eb);
+        return;
+    }
+
+    term_begin_update(env->term);
+    edit_clear_for_redraw(env, eb, session->prompt_prefix_lines);
+    session->prompt_prefix_hidden = true;
+    edit_refresh(env, eb);
+    term_end_update(env->term);
+}
+
 static void edit_menu_finish(ic_env_t* env, editor_t* eb, edit_menu_session_t* session,
                              bool restore_undo, bool refresh) {
     if (eb == NULL || session == NULL) {
         return;
     }
 
-    edit_menu_scrollbar_release(env, eb, &session->scrollbar);
+    edit_scrollbar_release(env, eb, &session->scrollbar);
     sbuf_clear(eb->extra);
+    edit_highlight_cache_clear(eb);
     eb->disable_undo = false;
     if (restore_undo) {
         editor_undo_restore(eb, false);
     }
 
     if (session->prompt_prefix_hidden) {
-        edit_clear_with_prompt_prefix(env, eb, 0);
-        eb->cur_rows = 1;
-        eb->input_rows = 1;
-        eb->cur_row = 0;
-        eb->view_first_row = 0;
-        eb->view_rows = 1;
-        eb->view_input_rows = 1;
+        term_begin_update(env->term);
+        edit_clear_for_redraw(env, eb, 0);
     }
 
     eb->prompt_text = session->prompt_text;
@@ -700,6 +747,9 @@ static void edit_menu_finish(ic_env_t* env, editor_t* eb, edit_menu_session_t* s
     if (refresh || session->prompt_prefix_hidden) {
         edit_refresh(env, eb);
     }
+    if (session->prompt_prefix_hidden) {
+        term_end_update(env->term);
+    }
 }
 
 static ssize_t edit_menu_input_rows(ic_env_t* env, editor_t* eb) {
@@ -718,28 +768,12 @@ static ssize_t edit_menu_input_rows(ic_env_t* env, editor_t* eb) {
 
     rowcol_t rc_dummy;
     memset(&rc_dummy, 0, sizeof(rc_dummy));
-    ssize_t input_rows = sbuf_get_rc_at_pos(eb->input, eb->termw, promptw, cpromptw,
+    ssize_t input_rows = sbuf_get_rc_at_pos(eb->input, eb->inputw, promptw, cpromptw,
                                             env->line_wrap_marker_width, input_len, &rc_dummy);
     if (input_rows <= 0) {
         input_rows = 1;
     }
     return edit_visible_input_row_count(env, eb, input_rows);
-}
-
-static ssize_t edit_menu_available_lines(ic_env_t* env, editor_t* eb, ssize_t reserved_rows,
-                                         ssize_t min_lines, size_t max_lines, bool maximized) {
-    if (env == NULL || eb == NULL) {
-        return min_lines;
-    }
-
-    ssize_t available_lines = edit_available_terminal_rows(env, eb) - reserved_rows;
-    if (available_lines < min_lines) {
-        available_lines = min_lines;
-    }
-    if (!maximized && available_lines > (ssize_t)max_lines) {
-        available_lines = (ssize_t)max_lines;
-    }
-    return available_lines;
 }
 
 static ssize_t edit_menu_rendered_rows(ic_env_t* env, editor_t* eb, const char* text) {
@@ -753,15 +787,35 @@ static ssize_t edit_menu_rendered_rows(ic_env_t* env, editor_t* eb, const char* 
     }
 
     bbcode_append(env->bbcode, text, rendered, NULL);
-    rowcol_t rc_dummy;
-    memset(&rc_dummy, 0, sizeof(rc_dummy));
-    ssize_t rows = sbuf_get_rc_at_pos(rendered, term_get_width(env->term), 0, 0,
-                                      env->line_wrap_marker_width, sbuf_len(rendered), &rc_dummy);
-    if (sbuf_ends_with_newline(rendered) && rows > 0) {
-        rows--;
-    }
+    const ssize_t rows =
+        edit_menu_text_rows(rendered, term_get_width(env->term), env->line_wrap_marker_width);
     sbuf_free(rendered);
     return (rows > 0 ? rows : 1);
+}
+
+static ssize_t edit_menu_status_rows(ic_env_t* env, editor_t* eb) {
+    if (!env->status_line_under_menu) {
+        return 0;
+    }
+    return edit_menu_rendered_rows(env, eb, sbuf_string(eb->mouse_status)) +
+           edit_menu_rendered_rows(env, eb, sbuf_string(eb->status));
+}
+
+static ssize_t edit_menu_available_lines(ic_env_t* env, editor_t* eb, ssize_t reserved_rows,
+                                         ssize_t min_lines, size_t max_lines, bool maximized) {
+    if (env == NULL || eb == NULL) {
+        return min_lines;
+    }
+
+    ssize_t available_lines =
+        edit_available_terminal_rows(env, eb) - reserved_rows - edit_menu_status_rows(env, eb);
+    if (available_lines < min_lines) {
+        available_lines = min_lines;
+    }
+    if (!maximized && available_lines > (ssize_t)max_lines) {
+        available_lines = (ssize_t)max_lines;
+    }
+    return available_lines;
 }
 
 static edit_menu_window_t edit_menu_window_for(ic_env_t* env, ssize_t item_count,
@@ -794,17 +848,16 @@ static ssize_t edit_menu_page_selection(ic_env_t* env, ssize_t page, ssize_t scr
 
 // Scrollbar gestures own their entire press/release sequence. Handle them before smart
 // mouse selection can relinquish capture or an item click can accept a menu entry.
-static bool edit_menu_scrollbar_event(ic_env_t* env, editor_t* eb, edit_menu_scrollbar_t* bar,
-                                      code_t key, bool mouse_enabled, ssize_t* scroll_offset,
-                                      ssize_t* selected) {
+static bool edit_scrollbar_event(ic_env_t* env, editor_t* eb, edit_scrollbar_t* bar, code_t key,
+                                 bool mouse_enabled, ssize_t* scroll_offset, ssize_t* selected) {
     if (KEY_NO_MODS(key) != KEY_EVENT_MOUSE_OTHER) {
         if (key != KEY_NONE) {
-            edit_menu_scrollbar_release(env, eb, bar);
+            edit_scrollbar_release(env, eb, bar);
         }
         return false;
     }
     if (!mouse_enabled) {
-        edit_menu_scrollbar_release(env, eb, bar);
+        edit_scrollbar_release(env, eb, bar);
         return false;
     }
 
@@ -842,7 +895,7 @@ static bool edit_menu_scrollbar_event(ic_env_t* env, editor_t* eb, edit_menu_scr
             }
         }
         if (event.action == TTY_MOUSE_ACTION_LEFT_RELEASE) {
-            edit_menu_scrollbar_release(env, eb, bar);
+            edit_scrollbar_release(env, eb, bar);
             bar->discard_release = false;
         }
         return true;
@@ -856,12 +909,12 @@ static bool edit_menu_scrollbar_event(ic_env_t* env, editor_t* eb, edit_menu_scr
     if (!edit_mouse_event_to_target_rowcol(env, eb, &event, &row, &column, NULL)) {
         return false;
     }
-    row -= eb->input_rows + bar->first_row;
+    row -= (bar->in_input ? eb->view_first_row : eb->input_rows) + bar->first_row;
     if (column != bar->column || row < 0 || row >= bar->rows) {
         return false;
     }
 
-    edit_menu_scrollbar_release(env, eb, bar);
+    edit_scrollbar_release(env, eb, bar);
     bar->discard_release = false;
     bar->pressed = true;
     eb->mouse_left_button_down = false;
@@ -870,6 +923,10 @@ static bool edit_menu_scrollbar_event(ic_env_t* env, editor_t* eb, edit_menu_scr
         bar->drag_top = event.row - row;
         bar->drag_grab = row - bar->thumb_row;
         bar->drag_last_row = event.row;
+        if (!eb->mouse_focus_reporting_enabled) {
+            edit_set_mouse_focus_reporting(env, eb, true);
+            bar->focus_reporting_added = true;
+        }
         if (eb->mouse_reporting_mode != IC_MOUSE_CLICKING_SMART) {
             term_write(env->term, "\x1b[?1002h");
             term_flush(env->term);
@@ -895,7 +952,7 @@ typedef struct edit_menu_scrollbar_render_s {
     stringbuf_t* output;
     const attr_t* attrs;
     ssize_t length;
-    edit_menu_scrollbar_t* bar;
+    edit_scrollbar_t* bar;
 } edit_menu_scrollbar_render_t;
 
 static bool edit_menu_scrollbar_render_row(const char* text, ssize_t row, ssize_t start,
@@ -905,7 +962,7 @@ static bool edit_menu_scrollbar_render_row(const char* text, ssize_t row, ssize_
     ic_unused(wrapped);
     ic_unused(result);
     const edit_menu_scrollbar_render_t* render = (const edit_menu_scrollbar_render_t*)arg;
-    const edit_menu_scrollbar_t* bar = render->bar;
+    const edit_scrollbar_t* bar = render->bar;
     if (row >= bar->rows) {
         return true;
     }
@@ -924,11 +981,13 @@ static bool edit_menu_scrollbar_render_row(const char* text, ssize_t row, ssize_
 
 // Decorate only item rows, preserving their attributes and leaving headers/help full width.
 // The last terminal cell stays empty to avoid delayed-wrap behavior on terminal emulators.
-static void edit_menu_append_scrollbar(ic_env_t* env, editor_t* eb, edit_menu_scrollbar_t* bar,
+static void edit_menu_append_scrollbar(ic_env_t* env, editor_t* eb, edit_scrollbar_t* bar,
                                        ssize_t items_start, const edit_menu_window_t* window) {
     bar->rows = 0;
     const ssize_t content_width = edit_menu_content_width(env);
-    if (window->max_scroll <= 0 || window->display_count <= 0 || content_width < 4) {
+    if (!env->show_scrollbars || window->max_scroll <= 0 || window->display_count <= 0 ||
+        content_width < 4) {
+        edit_scrollbar_release(env, eb, bar);
         return;
     }
     stringbuf_t* plain = sbuf_new(env->mem);
@@ -941,21 +1000,11 @@ static void edit_menu_append_scrollbar(ic_env_t* env, editor_t* eb, edit_menu_sc
     bbcode_append(env->bbcode, sbuf_string(eb->extra) + items_start, plain, attrs);
     const ssize_t length = sbuf_len(plain);
     const bool trailing_newline = sbuf_ends_with_newline(plain);
-    rowcol_t rc = {0};
     // Also respect the renderer's margin for a custom, wider wrap marker.
     bar->column = content_width;
-    bar->rows = sbuf_get_rc_at_pos(plain, content_width + 1, 0, 0, 1, length, &rc) -
-                (trailing_newline ? 1 : 0);
-    bar->display_count = window->display_count;
-    bar->max_scroll = window->max_scroll;
-    bar->thumb_rows = (ssize_t)((double)bar->rows * (double)window->display_count /
-                                (double)(window->max_scroll + window->display_count));
-    if (bar->thumb_rows < 1) {
-        bar->thumb_rows = 1;
-    }
-    bar->thumb_row = (ssize_t)((double)(bar->rows - bar->thumb_rows) *
-                                   (double)window->scroll_offset / (double)window->max_scroll +
-                               0.5);
+    bar->rows = edit_menu_text_rows(plain, content_width + 1, 1);
+    edit_scrollbar_layout(bar, bar->rows, window->display_count, window->max_scroll,
+                          window->scroll_offset);
 
     sbuf_delete_at(eb->extra, items_start, sbuf_len(eb->extra) - items_start);
     bar->first_row = edit_menu_rendered_rows(env, eb, sbuf_string(eb->extra)) +
@@ -1050,166 +1099,6 @@ static const char* edit_menu_first_line_end(const char* str) {
     return p;
 }
 
-static bool edit_menu_contains_line_break(const char* str) {
-    if (str == NULL) {
-        return false;
-    }
-    return (strchr(str, '\n') != NULL || strchr(str, '\r') != NULL);
-}
-
-static ssize_t edit_menu_line_count(const char* str) {
-    if (str == NULL || *str == '\0') {
-        return 1;
-    }
-
-    ssize_t lines = 1;
-    for (const char* p = str; *p != '\0'; ++p) {
-        if (*p == '\n') {
-            lines++;
-        } else if (*p == '\r') {
-            lines++;
-            if (p[1] == '\n') {
-                ++p;
-            }
-        }
-    }
-    return lines;
-}
-
-static ssize_t edit_menu_line_prefix_len(const char* display, ssize_t max_rows) {
-    if (display == NULL || max_rows < 1) {
-        return 0;
-    }
-
-    const char* end = display;
-    ssize_t row = 1;
-    while (*end != '\0') {
-        if (*end != '\n' && *end != '\r') {
-            ++end;
-            continue;
-        }
-        if (row >= max_rows) {
-            break;
-        }
-        row++;
-        if (*end == '\r' && end[1] == '\n') {
-            ++end;
-        }
-        ++end;
-    }
-    return (ssize_t)(end - display);
-}
-
-static ssize_t edit_menu_multiline_preview_row_count(ic_env_t* env, const char* display) {
-    if (env == NULL || display == NULL || *display == '\0') {
-        return 1;
-    }
-
-    stringbuf_t* preview = sbuf_new(env->mem);
-    if (preview == NULL) {
-        return edit_menu_line_count(display);
-    }
-
-    sbuf_replace(preview, display);
-    rowcol_t rc_dummy = {0};
-    ssize_t rows = sbuf_get_rc_at_pos(preview, edit_menu_content_width(env), 2, 2,
-                                      env->line_wrap_marker_width, sbuf_len(preview), &rc_dummy);
-    sbuf_free(preview);
-    const ssize_t logical_rows = edit_menu_line_count(display);
-    if (rows < logical_rows) {
-        rows = logical_rows;
-    }
-    return (rows > 0 ? rows : 1);
-}
-
-static ssize_t edit_menu_expanded_preview_row_count(ic_env_t* env, const char* display,
-                                                    const char* suffix_prefix, const char* suffix) {
-    if (env == NULL || display == NULL) {
-        return 1;
-    }
-
-    stringbuf_t* preview = sbuf_new(env->mem);
-    if (preview == NULL) {
-        return edit_menu_multiline_preview_row_count(env, display);
-    }
-
-    (void)sbuf_append(preview, display);
-    if (suffix != NULL && suffix[0] != '\0') {
-        if (suffix_prefix != NULL) {
-            (void)sbuf_append(preview, suffix_prefix);
-        }
-        (void)sbuf_append(preview, suffix);
-    }
-
-    const ssize_t rows = edit_menu_multiline_preview_row_count(env, sbuf_string(preview));
-    sbuf_free(preview);
-    return rows;
-}
-
-static ssize_t edit_menu_multiline_preview_visible_len(ic_env_t* env, const char* display,
-                                                       ssize_t max_rows, bool* truncated) {
-    const ssize_t display_len = (display == NULL ? 0 : ic_strlen(display));
-    if (truncated != NULL) {
-        *truncated = false;
-    }
-    if (env == NULL || display == NULL || display_len <= 0) {
-        return 0;
-    }
-    if (max_rows < 1) {
-        max_rows = 1;
-    }
-
-    stringbuf_t* preview = sbuf_new(env->mem);
-    if (preview == NULL) {
-        const ssize_t visible_len = edit_menu_line_prefix_len(display, max_rows);
-        if (truncated != NULL) {
-            *truncated = (visible_len < display_len);
-        }
-        return visible_len;
-    }
-
-    sbuf_replace(preview, display);
-    rowcol_t rc_dummy = {0};
-    const ssize_t term_width = edit_menu_content_width(env);
-    const ssize_t rendered_rows = sbuf_get_rc_at_pos(
-        preview, term_width, 2, 2, env->line_wrap_marker_width, display_len, &rc_dummy);
-    const ssize_t logical_rows = edit_menu_line_count(display);
-    if (rendered_rows <= max_rows && logical_rows <= max_rows) {
-        sbuf_free(preview);
-        return display_len;
-    }
-
-    ssize_t visible_len = display_len;
-    if (logical_rows > max_rows) {
-        visible_len = edit_menu_line_prefix_len(display, max_rows);
-    }
-    ssize_t last_row_columns = term_width - 2 - 3;  // continuation indent and ellipsis
-    if (last_row_columns < 0) {
-        last_row_columns = 0;
-    }
-    const ssize_t wrapped_visible_len =
-        (rendered_rows > max_rows
-             ? sbuf_get_pos_at_rc(preview, term_width, 2, 2, env->line_wrap_marker_width,
-                                  max_rows - 1, last_row_columns)
-             : display_len);
-    sbuf_free(preview);
-    if (rendered_rows > max_rows) {
-        if (wrapped_visible_len < 0) {
-            visible_len = 0;
-        } else if (wrapped_visible_len < visible_len) {
-            visible_len = wrapped_visible_len;
-        }
-    }
-    while (visible_len > 0 &&
-           (display[visible_len - 1] == '\n' || display[visible_len - 1] == '\r')) {
-        visible_len--;
-    }
-    if (truncated != NULL) {
-        *truncated = (visible_len < display_len);
-    }
-    return visible_len;
-}
-
 static void edit_menu_append_indented_newlines(stringbuf_t* sb, const char* text, ssize_t len) {
     if (sb == NULL || text == NULL || len <= 0) {
         return;
@@ -1222,7 +1111,7 @@ static void edit_menu_append_indented_newlines(stringbuf_t* sb, const char* text
             continue;
         }
         if (p > segment) {
-            (void)sbuf_append_n(sb, segment, p - segment);
+            edit_menu_append_escaped_n(sb, segment, p - segment);
         }
         (void)sbuf_append(sb, "\n  ");
         if (*p == '\r' && p + 1 < end && p[1] == '\n') {
@@ -1231,74 +1120,8 @@ static void edit_menu_append_indented_newlines(stringbuf_t* sb, const char* text
         segment = p + 1;
     }
     if (segment < end) {
-        (void)sbuf_append_n(sb, segment, end - segment);
+        edit_menu_append_escaped_n(sb, segment, end - segment);
     }
-}
-
-static bool edit_menu_append_multiline_preview(ic_env_t* env, editor_t* eb, const char* display,
-                                               bool syntax_highlight, bool parse_bbcode,
-                                               ssize_t max_rows, const char* suffix_prefix,
-                                               const char* suffix) {
-    if (env == NULL || eb == NULL || display == NULL) {
-        return false;
-    }
-
-    stringbuf_t* combined = sbuf_new(env->mem);
-    if (combined == NULL) {
-        suffix_prefix = NULL;
-        suffix = NULL;
-    } else {
-        (void)sbuf_append(combined, display);
-        if (suffix != NULL && suffix[0] != '\0') {
-            if (suffix_prefix != NULL) {
-                (void)sbuf_append(combined, suffix_prefix);
-            }
-            (void)sbuf_append(combined, suffix);
-        }
-    }
-
-    const char* preview_text = (combined == NULL ? display : sbuf_string(combined));
-    bool truncated = false;
-    const ssize_t visible_len =
-        edit_menu_multiline_preview_visible_len(env, preview_text, max_rows, &truncated);
-    const ssize_t display_len = ic_strlen(display);
-    const ssize_t display_visible_len = (visible_len < display_len ? visible_len : display_len);
-    ssize_t remaining = visible_len - display_visible_len;
-    const ssize_t suffix_prefix_len =
-        (suffix_prefix == NULL || suffix == NULL || suffix[0] == '\0' ? 0
-                                                                      : ic_strlen(suffix_prefix));
-    const ssize_t suffix_prefix_visible_len =
-        (remaining < suffix_prefix_len ? remaining : suffix_prefix_len);
-    remaining -= suffix_prefix_visible_len;
-    const ssize_t suffix_len = (suffix == NULL ? 0 : ic_strlen(suffix));
-    const ssize_t suffix_visible_len = (remaining < suffix_len ? remaining : suffix_len);
-    const char* arrow = (tty_is_utf8(env->tty) ? "\xE2\x86\x92" : ">");
-    if (syntax_highlight) {
-        (void)sbuf_append(eb->extra, "[ic-menu-selected][!pre]");
-        (void)sbuf_appendf(eb->extra, "%s ", arrow);
-        (void)sbuf_append(eb->extra, "[/pre]");
-        edit_menu_append_syntax_highlighted_text(env, eb->extra, display, display_visible_len,
-                                                 parse_bbcode, -1, 0, true, false, "  ");
-    } else {
-        (void)sbuf_append(eb->extra, "[ic-menu-selected][!pre]");
-        (void)sbuf_appendf(eb->extra, "%s ", arrow);
-        edit_menu_append_indented_newlines(eb->extra, display, display_visible_len);
-        (void)sbuf_append(eb->extra, "[/pre]");
-    }
-    if (suffix_prefix_visible_len > 0) {
-        edit_menu_append_indented_newlines(eb->extra, suffix_prefix, suffix_prefix_visible_len);
-    }
-    if (suffix_visible_len > 0) {
-        (void)sbuf_appendf(eb->extra, "[%s]", edit_menu_tag_style(true));
-        edit_menu_append_escaped_n(eb->extra, suffix, suffix_visible_len);
-        (void)sbuf_append(eb->extra, "[/]");
-    }
-    if (truncated) {
-        (void)sbuf_append(eb->extra, "...");
-    }
-    (void)sbuf_append(eb->extra, "[/ic-menu-selected]");
-    sbuf_free(combined);
-    return truncated;
 }
 
 static ssize_t edit_menu_visible_prefix(const char* s, ssize_t len, ssize_t max_columns,
@@ -1344,6 +1167,108 @@ typedef struct edit_menu_preview_s {
     bool append_ellipsis;
 } edit_menu_preview_t;
 
+static void edit_menu_finish_preview(stringbuf_t* preview, const char* suffix) {
+    edit_menu_append_tag_text(preview, true, suffix);
+    (void)sbuf_append(preview, "[/ic-menu-selected]\n");
+}
+
+static void edit_menu_clip_preview(stringbuf_t* preview, stringbuf_t* plain, attrbuf_t* attrs,
+                                   ssize_t width, ssize_t marker_width, ssize_t max_rows) {
+    const ssize_t row_start = sbuf_get_pos_at_rc(plain, width, 0, 0, marker_width, max_rows - 1, 0);
+    const char* text = sbuf_string(plain);
+    const char* last_row = text + row_start;
+    const ssize_t last_row_len = edit_menu_first_line_end(last_row) - last_row;
+    const ssize_t last_row_width = width - marker_width;
+    const ssize_t ellipsis_width = (last_row_width < 3 ? last_row_width : 3);
+    const ssize_t visible_len =
+        row_start +
+        edit_menu_visible_prefix(last_row, last_row_len, last_row_width - ellipsis_width, NULL);
+    const ssize_t len = sbuf_len(plain);
+    sbuf_clear(preview);
+    edit_menu_append_attr_slice(preview, text, visible_len, attrbuf_attrs(attrs, len), 0, len, -1,
+                                0, false, false, NULL);
+    if (ellipsis_width > 0) {
+        (void)sbuf_appendf(preview, "[ic-menu-selected]%.*s[/]", (int)ellipsis_width, "...");
+    }
+}
+
+static ssize_t edit_menu_prepare_multiline_preview(ic_env_t* env, stringbuf_t* preview,
+                                                   const char* display, bool syntax_highlight,
+                                                   const edit_menu_preview_t* clipped_display,
+                                                   const char* suffix, size_t command_max_rows,
+                                                   ssize_t max_rows, ssize_t item_count) {
+    if (preview == NULL) {
+        return 0;
+    }
+
+    stringbuf_t* plain = sbuf_new(env->mem);
+    attrbuf_t* attrs = attrbuf_new(env->mem);
+    if (plain == NULL || attrs == NULL) {
+        sbuf_free(plain);
+        attrbuf_free(attrs);
+        return 0;
+    }
+
+    sbuf_clear(preview);
+    const char* arrow = (tty_is_utf8(env->tty) ? "\xE2\x86\x92" : ">");
+    const ssize_t display_len =
+        (clipped_display == NULL ? ic_strlen(display) : clipped_display->visible_len);
+    (void)sbuf_appendf(preview, "[ic-menu-selected][!pre]%s [/pre]", arrow);
+    if (syntax_highlight) {
+        edit_menu_append_syntax_highlighted_text(env, preview, display, display_len, false, -1, 0,
+                                                 true, false, "  ");
+    } else {
+        edit_menu_append_indented_newlines(preview, display, display_len);
+    }
+    if (clipped_display != NULL && clipped_display->append_ellipsis) {
+        (void)sbuf_append(preview, "...");
+    }
+    const ssize_t command_end = sbuf_len(preview);
+    edit_menu_finish_preview(preview, suffix);
+    bbcode_append(env->bbcode, sbuf_string(preview), plain, attrs);
+
+    ssize_t width = term_get_width(env->term);
+    ssize_t marker_width = env->line_wrap_marker_width;
+    ssize_t rows = edit_menu_text_rows(plain, width, marker_width);
+    const ssize_t content_width = edit_menu_content_width(env);
+    if (env->show_scrollbars && content_width >= 4 && item_count > 1 &&
+        rows > max_rows - (item_count - 1)) {
+        // Use the same width as the scrollbar renderer when the items need to scroll.
+        width = content_width + 1;
+        marker_width = 1;
+        rows = edit_menu_text_rows(plain, width, marker_width);
+    }
+
+    if (command_max_rows < (size_t)max_rows && rows > (ssize_t)command_max_rows) {
+        sbuf_delete_at(preview, command_end, sbuf_len(preview) - command_end);
+        sbuf_clear(plain);
+        attrbuf_clear(attrs);
+        bbcode_append(env->bbcode, sbuf_string(preview), plain, attrs);
+        const ssize_t command_rows =
+            sbuf_for_each_row(plain, width, 0, 0, marker_width, NULL, NULL, NULL);
+        if (command_rows > (ssize_t)command_max_rows) {
+            edit_menu_clip_preview(preview, plain, attrs, width, marker_width,
+                                   (ssize_t)command_max_rows);
+            (void)sbuf_append(preview, "[ic-menu-selected]");
+        }
+        edit_menu_finish_preview(preview, suffix);
+        sbuf_clear(plain);
+        attrbuf_clear(attrs);
+        bbcode_append(env->bbcode, sbuf_string(preview), plain, attrs);
+        rows = edit_menu_text_rows(plain, width, marker_width);
+    }
+
+    if (rows > max_rows) {
+        edit_menu_clip_preview(preview, plain, attrs, width, marker_width, max_rows);
+        (void)sbuf_append_char(preview, '\n');
+        rows = max_rows;
+    }
+
+    sbuf_free(plain);
+    attrbuf_free(attrs);
+    return rows;
+}
+
 static edit_menu_preview_t edit_menu_preview(const char* display, ssize_t max_columns) {
     const char* line_end = edit_menu_first_line_end(display);
     const ssize_t entry_len = line_end ? line_end - display : ic_strlen(display);
@@ -1376,44 +1301,36 @@ static void edit_menu_append_highlighted_prefix(stringbuf_t* sb, const char* dis
         return;
     }
 
-    if (highlight && match_len > 0 && match_pos >= 0) {
-        if (match_pos < 0) {
-            match_pos = 0;
+    if (highlight && match_len > 0 && match_pos >= 0 && match_pos < visible_len) {
+        if (match_pos > 0) {
+            edit_menu_append_escaped_n(sb, display, match_pos);
         }
-        if (match_pos < visible_len) {
-            if (match_pos > 0) {
-                ssize_t prefix_len = (match_pos <= visible_len ? match_pos : visible_len);
-                (void)sbuf_append_n(sb, display, prefix_len);
-            }
 
-            if (match_len > 0) {
-                if (match_pos + match_len > entry_len) {
-                    match_len = entry_len - match_pos;
-                }
-                if (match_pos + match_len > visible_len) {
-                    match_len = visible_len - match_pos;
-                }
-            }
-
-            if (match_len > 0) {
-                if (selected) {
-                    (void)sbuf_append(sb, "[/pre][u][!pre]");
-                } else {
-                    (void)sbuf_append(sb, "[/pre][u ic-emphasis][!pre]");
-                }
-                (void)sbuf_append_n(sb, display + match_pos, match_len);
-                (void)sbuf_append(sb, "[/pre][/u][!pre]");
-            }
-
-            ssize_t suffix_start = match_pos + match_len;
-            if (suffix_start < visible_len) {
-                (void)sbuf_append_n(sb, display + suffix_start, visible_len - suffix_start);
-            }
-            return;
+        if (match_pos + match_len > entry_len) {
+            match_len = entry_len - match_pos;
         }
+        if (match_pos + match_len > visible_len) {
+            match_len = visible_len - match_pos;
+        }
+
+        if (match_len > 0) {
+            if (selected) {
+                (void)sbuf_append(sb, "[u]");
+            } else {
+                (void)sbuf_append(sb, "[u ic-emphasis]");
+            }
+            edit_menu_append_escaped_n(sb, display + match_pos, match_len);
+            (void)sbuf_append(sb, "[/u]");
+        }
+
+        ssize_t suffix_start = match_pos + match_len;
+        if (suffix_start < visible_len) {
+            edit_menu_append_escaped_n(sb, display + suffix_start, visible_len - suffix_start);
+        }
+        return;
     }
 
-    (void)sbuf_append_n(sb, display, visible_len);
+    edit_menu_append_escaped_n(sb, display, visible_len);
 }
 
 static void edit_menu_append_scroll_hint(stringbuf_t* sb, ssize_t item_count, ssize_t display_count,
@@ -1496,6 +1413,20 @@ static bool edit_menu_mouse_event_is_left_click(ic_env_t* env) {
             mouse_event.action == TTY_MOUSE_ACTION_LEFT_RELEASE);
 }
 
+static bool edit_menu_apply_mouse_selection(ic_env_t* env, editor_t* eb,
+                                            edit_menu_session_t* session, bool hit,
+                                            bool accept_selection, code_t accept_key, code_t* key) {
+    if (!hit && edit_menu_mouse_event_is_left_click(env)) {
+        (void)edit_menu_mouse_suspend(env, eb, &session->mouse_scroll_enabled,
+                                      &session->mouse_suspended);
+    }
+    if (!hit || !accept_selection) {
+        return false;
+    }
+    *key = accept_key;
+    return true;
+}
+
 // Shared menu input distinguishes changes to the search from navigation/redraws.
 typedef enum edit_menu_input_e {
     EDIT_MENU_INPUT_UNHANDLED,
@@ -1504,28 +1435,54 @@ typedef enum edit_menu_input_e {
     EDIT_MENU_INPUT_CASE
 } edit_menu_input_t;
 
+static bool edit_menu_wheel_at_boundary(code_t key, ssize_t count, ssize_t selected,
+                                        ssize_t first_selection) {
+    const code_t plain = KEY_NO_MODS(key);
+    if (plain == KEY_EVENT_MOUSE_WHEEL_UP) {
+        return count <= 0 || selected == first_selection;
+    }
+    if (plain == KEY_EVENT_MOUSE_WHEEL_DOWN) {
+        return count <= 0 || selected >= count - 1;
+    }
+    return false;
+}
+
 static bool edit_menu_read_event(ic_env_t* env, editor_t* eb, edit_menu_session_t* session,
-                                 code_t* key, ssize_t* scroll_offset, ssize_t* selected) {
-    *key = KEY_ESC;
-    (void)edit_menu_read_key(env, eb, key);
-    if (*key == KEY_EVENT_RESIZE || tty_term_resize_event(env->tty)) {
-        edit_menu_scrollbar_release(env, eb, &session->scrollbar);
-        (void)edit_resize(env, eb);
+                                 code_t* key, ssize_t* scroll_offset, ssize_t* selected,
+                                 ssize_t count, ssize_t first_selection) {
+    for (;;) {
+        *key = KEY_ESC;
+        (void)edit_menu_read_key(env, eb, key);
+        const bool resize = (*key == KEY_EVENT_RESIZE || tty_term_resize_event(env->tty));
+        if (resize) {
+            edit_scrollbar_release(env, eb, &session->scrollbar);
+            (void)edit_resize(env, eb);
+        }
+        if (edit_scrollbar_event(env, eb, &session->scrollbar, *key, session->mouse_scroll_enabled,
+                                 scroll_offset, selected)) {
+            return false;
+        }
+        if (edit_menu_mouse_prepare_key(env, eb, *key, true, &session->mouse_scroll_enabled,
+                                        &session->mouse_suspended)) {
+            return false;
+        }
+        if (session->mouse_scroll_enabled &&
+            edit_menu_wheel_at_boundary(*key, count, *selected, first_selection)) {
+            if (resize) {
+                return false;
+            }
+            continue;
+        }
+        sbuf_clear(eb->extra);
+        if (edit_menu_controls_handle_key(env, *key)) {
+            return false;
+        }
+        if (*key == KEY_LINEFEED) {
+            session->maximized = !session->maximized;
+            return false;
+        }
+        return true;
     }
-    sbuf_clear(eb->extra);
-    if (edit_menu_scrollbar_event(env, eb, &session->scrollbar, *key, session->mouse_scroll_enabled,
-                                  scroll_offset, selected)) {
-        return false;
-    }
-    if (edit_menu_mouse_prepare_key(env, eb, *key, true, &session->mouse_scroll_enabled,
-                                    &session->mouse_suspended)) {
-        return false;
-    }
-    if (*key == KEY_LINEFEED) {
-        session->maximized = !session->maximized;
-        return false;  // redraw without changing the query or selection
-    }
-    return true;
 }
 
 static edit_menu_input_t edit_menu_handle_input(ic_env_t* env, editor_t* eb, code_t key,
@@ -1559,8 +1516,9 @@ static edit_menu_input_t edit_menu_handle_input(ic_env_t* env, editor_t* eb, cod
     } else if (key == KEY_DEL) {
         edit_delete_char(env, eb);
         return EDIT_MENU_INPUT_QUERY;
-    } else if (key == KEY_F1) {
-        edit_show_help(env, eb);
+    } else if (key == KEY_CTRL_U) {
+        edit_delete_to_start_of_line(env, eb);
+        return EDIT_MENU_INPUT_QUERY;
     } else {
         char chr;
         unicode_t uchr;

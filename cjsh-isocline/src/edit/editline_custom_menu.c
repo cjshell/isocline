@@ -26,42 +26,15 @@
   SOFTWARE.
 */
 
-//-------------------------------------------------------------
 // Application-provided menu: this file is included in editline.c
-//-------------------------------------------------------------
 
 static const char* const k_custom_menu_footer =
     "[ic-diminish](↑↓/wheel:navigate shift+↑/↓:page enter/tab:select "
     "alt+c:case ctrl+j:resize esc:cancel)[/]";
 
-typedef struct custom_menu_match_s {
-    ssize_t item_idx;
-    int score;
-    ssize_t match_pos;
-    ssize_t match_len;
-} custom_menu_match_t;
-
-static int custom_menu_compare_matches(const void* left, const void* right) {
-    const custom_menu_match_t* a = (const custom_menu_match_t*)left;
-    const custom_menu_match_t* b = (const custom_menu_match_t*)right;
-    if (a == NULL || b == NULL) {
-        return 0;
-    }
-    if (b->score != a->score) {
-        return (b->score - a->score);
-    }
-    if (a->item_idx < b->item_idx) {
-        return -1;
-    }
-    if (a->item_idx > b->item_idx) {
-        return 1;
-    }
-    return 0;
-}
-
 static ssize_t custom_menu_search(const ic_menu_item_t* items, ssize_t item_count,
                                   const char* query, bool case_sensitive,
-                                  custom_menu_match_t* matches) {
+                                  command_palette_match_t* matches) {
     if (items == NULL || item_count <= 0 || matches == NULL) {
         return 0;
     }
@@ -90,19 +63,15 @@ static ssize_t custom_menu_search(const ic_menu_item_t* items, ssize_t item_coun
     }
 
     if (count > 1 && query != NULL && query[0] != '\0') {
-        qsort(matches, (size_t)count, sizeof(matches[0]), custom_menu_compare_matches);
+        qsort(matches, (size_t)count, sizeof(matches[0]), command_palette_compare_matches);
     }
     return count;
 }
 
 static void custom_menu_render_item(ic_env_t* env, editor_t* eb, stringbuf_t* display_buffer,
-                                    const ic_menu_item_t* item, const custom_menu_match_t* match,
-                                    bool is_filtered, bool is_selected,
-                                    ssize_t selected_preview_limit) {
-    if (env == NULL || eb == NULL || display_buffer == NULL || item == NULL || match == NULL) {
-        return;
-    }
-
+                                    const ic_menu_item_t* item,
+                                    const command_palette_match_t* match, bool is_filtered,
+                                    bool is_selected) {
     sbuf_clear(display_buffer);
     (void)sbuf_append(display_buffer, item->label);
     if (item->description != NULL && item->description[0] != '\0') {
@@ -115,16 +84,6 @@ static void custom_menu_render_item(ic_env_t* env, editor_t* eb, stringbuf_t* di
         return;
     }
 
-    // Keep ordinary entries compact, but let the focused item's description use the same
-    // multi-row preview treatment as history search. This makes long descriptions readable
-    // without allowing every entry to consume the menu viewport.
-    if (is_selected && item->description != NULL && item->description[0] != '\0' &&
-        selected_preview_limit > 1) {
-        (void)edit_menu_append_multiline_preview(env, eb, display, false, false,
-                                                 selected_preview_limit, NULL, NULL);
-        (void)sbuf_append(eb->extra, "\n");
-        return;
-    }
     const edit_menu_preview_t preview =
         edit_menu_preview(display, edit_menu_content_width(env) - 2);
 
@@ -132,7 +91,7 @@ static void custom_menu_render_item(ic_env_t* env, editor_t* eb, stringbuf_t* di
         (void)sbuf_append(eb->extra, "[ic-menu-selected]");
     }
     const char* arrow = (tty_is_utf8(env->tty) ? "\xE2\x86\x92" : ">");
-    (void)sbuf_appendf(eb->extra, "[!pre]%s ", (is_selected ? arrow : " "));
+    (void)sbuf_appendf(eb->extra, "[!pre]%s [/pre]", (is_selected ? arrow : " "));
     bool highlight_match = (is_filtered && match->match_len > 0 && match->match_pos >= 0);
     edit_menu_append_highlighted_prefix(eb->extra, display, preview.visible_len, preview.entry_len,
                                         match->match_pos, match->match_len, is_selected,
@@ -140,7 +99,6 @@ static void custom_menu_render_item(ic_env_t* env, editor_t* eb, stringbuf_t* di
     if (preview.append_ellipsis) {
         (void)sbuf_append(eb->extra, "...");
     }
-    (void)sbuf_append(eb->extra, "[/pre]");
     if (is_selected) {
         (void)sbuf_append(eb->extra, "[/ic-menu-selected]");
     }
@@ -151,11 +109,6 @@ static bool custom_menu_mouse_select(ic_env_t* env, editor_t* eb, ssize_t item_c
                                      ssize_t scroll_offset, ssize_t display_count,
                                      ssize_t selected_idx, ssize_t selected_preview_limit,
                                      ssize_t* new_selected_idx, bool* accept_selection) {
-    if (env == NULL || eb == NULL || env->tty == NULL || new_selected_idx == NULL ||
-        accept_selection == NULL) {
-        return false;
-    }
-
     *accept_selection = false;
     tty_mouse_event_t mouse_event;
     if (!tty_get_last_mouse_event(env->tty, &mouse_event) ||
@@ -198,11 +151,12 @@ static bool edit_custom_menu(ic_env_t* env, editor_t* eb, const char* prompt_tex
                              const ic_menu_item_t* items, ssize_t item_count,
                              size_t* selected_index, ic_menu_accept_t* accept) {
     if (env == NULL || eb == NULL || env->tty == NULL || items == NULL || item_count <= 0 ||
-        item_count > SSIZE_MAX / ssizeof(custom_menu_match_t)) {
+        item_count > SSIZE_MAX / ssizeof(command_palette_match_t)) {
         return false;
     }
 
-    custom_menu_match_t* matches = mem_zalloc_tp_n(env->mem, custom_menu_match_t, item_count);
+    command_palette_match_t* matches =
+        mem_zalloc_tp_n(env->mem, command_palette_match_t, item_count);
     stringbuf_t* display_buffer = sbuf_new(env->mem);
     if (matches == NULL || display_buffer == NULL) {
         mem_free(env->mem, matches);
@@ -249,25 +203,9 @@ again:;
         (menu_session.mouse_scroll_enabled ? " | Mouse clicking is enabled" : "");
 
     if (match_count > 0) {
-        if (is_filtered) {
-            (void)sbuf_appendf(eb->extra, "[ic-info]Items found - case %s%s[/]\n",
-                               session_case_sensitive ? "sensitive" : "insensitive", mouse_suffix);
-        } else {
-            (void)sbuf_appendf(eb->extra, "[ic-info]Items - case %s%s[/]\n",
-                               session_case_sensitive ? "sensitive" : "insensitive", mouse_suffix);
-        }
-
-        if (selected_idx >= 0 && selected_idx < match_count) {
-            const ic_menu_item_t* selected_item = &items[matches[selected_idx].item_idx];
-            if (selected_item->description != NULL && selected_item->description[0] != '\0') {
-                sbuf_clear(display_buffer);
-                (void)sbuf_append(display_buffer, selected_item->label);
-                (void)sbuf_append(display_buffer, " - ");
-                (void)sbuf_append(display_buffer, selected_item->description);
-                selected_preview_limit =
-                    edit_menu_multiline_preview_row_count(env, sbuf_string(display_buffer));
-            }
-        }
+        (void)sbuf_appendf(eb->extra, "[ic-info]%s - case %s%s[/]\n",
+                           is_filtered ? "Items found" : "Items",
+                           session_case_sensitive ? "sensitive" : "insensitive", mouse_suffix);
 
         const ssize_t reserved_rows =
             edit_menu_input_rows(env, eb) +
@@ -275,16 +213,20 @@ again:;
             (!env->no_help ? edit_menu_rendered_rows(env, eb, k_custom_menu_footer) : 0) + 1;
         ssize_t available_lines = edit_menu_available_lines(
             env, eb, reserved_rows, 1, env->custom_menu_max_line_count, menu_session.maximized);
-        if (selected_preview_limit > available_lines) {
-            selected_preview_limit = available_lines;
+        stringbuf_t* selected_preview = sbuf_new(env->mem);
+        const ic_menu_item_t* selected_item = &items[matches[selected_idx].item_idx];
+        if (available_lines > 1 && selected_item->description != NULL &&
+            selected_item->description[0] != '\0') {
+            sbuf_clear(display_buffer);
+            (void)sbuf_append(display_buffer, selected_item->label);
+            (void)sbuf_append(display_buffer, " - ");
+            (void)sbuf_append(display_buffer, selected_item->description);
+            selected_preview_limit = edit_menu_prepare_multiline_preview(
+                env, selected_preview, sbuf_string(display_buffer), false, NULL, NULL, SIZE_MAX,
+                available_lines, match_count);
         }
-        ssize_t rows_for_items = available_lines;
-        if (selected_preview_limit > 1) {
-            rows_for_items -= selected_preview_limit - 1;
-            if (rows_for_items < 1) {
-                rows_for_items = 1;
-            }
-        }
+        const ssize_t rows_for_items =
+            available_lines - (selected_preview_limit > 1 ? selected_preview_limit - 1 : 0);
         edit_menu_window_t window =
             edit_menu_window_for(env, match_count, rows_for_items, selected_idx, scroll_offset);
         last_display_count = window.display_count;
@@ -297,13 +239,18 @@ again:;
             if (match_idx >= match_count) {
                 break;
             }
-            const custom_menu_match_t* match = &matches[match_idx];
+            const command_palette_match_t* match = &matches[match_idx];
             if (match->item_idx < 0 || match->item_idx >= item_count) {
                 continue;
             }
+            if (match_idx == selected_idx && selected_preview_limit > 1) {
+                (void)sbuf_append(eb->extra, sbuf_string(selected_preview));
+                continue;
+            }
             custom_menu_render_item(env, eb, display_buffer, &items[match->item_idx], match,
-                                    is_filtered, match_idx == selected_idx, selected_preview_limit);
+                                    is_filtered, match_idx == selected_idx);
         }
+        sbuf_free(selected_preview);
         edit_menu_append_scrollbar(env, eb, &menu_session.scrollbar, items_start, &window);
         edit_menu_append_scroll_hint(eb->extra, match_count, last_display_count, scroll_offset);
     } else {
@@ -315,32 +262,25 @@ again:;
     if (!env->no_help) {
         (void)sbuf_append(eb->extra, k_custom_menu_footer);
     }
-    edit_refresh(env, eb);
+    edit_menu_refresh(env, eb, &menu_session);
 
     accepted_with_mouse = false;
     code_t c;
-    if (!edit_menu_read_event(env, eb, &menu_session, &c, &scroll_offset, &selected_idx)) {
+    if (!edit_menu_read_event(env, eb, &menu_session, &c, &scroll_offset, &selected_idx,
+                              match_count, 0)) {
         goto again;
     }
     code_t key_no_mods = KEY_NO_MODS(c);
     if (menu_session.mouse_scroll_enabled && key_no_mods == KEY_EVENT_MOUSE_OTHER) {
         bool accept_selection = false;
-        if (custom_menu_mouse_select(env, eb, match_count, scroll_offset, last_display_count,
-                                     selected_idx, selected_preview_limit, &selected_idx,
-                                     &accept_selection)) {
-            if (accept_selection) {
-                accepted_with_mouse = true;
-                c = KEY_ENTER;
-            } else {
-                goto again;
-            }
-        } else {
-            if (edit_menu_mouse_event_is_left_click(env)) {
-                (void)edit_menu_mouse_suspend(env, eb, &menu_session.mouse_scroll_enabled,
-                                              &menu_session.mouse_suspended);
-            }
+        const bool hit = custom_menu_mouse_select(
+            env, eb, match_count, scroll_offset, last_display_count, selected_idx,
+            selected_preview_limit, &selected_idx, &accept_selection);
+        if (!edit_menu_apply_mouse_selection(env, eb, &menu_session, hit, accept_selection,
+                                             KEY_ENTER, &c)) {
             goto again;
         }
+        accepted_with_mouse = true;
     }
 
     if (c == KEY_ESC || c == KEY_BELL || c == KEY_CTRL_C) {

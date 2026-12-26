@@ -1,0 +1,28 @@
+name: Standalone library
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify the mirrored directory
+        run: |
+          source_commit=$(cat CJSH_COMMIT)
+          [[ $source_commit =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --depth=1 https://github.com/cjshell/cjsh.git "$source_commit"
+          test "$(git rev-parse HEAD:cjsh-isocline)" = "$(git rev-parse FETCH_HEAD:cjsh-isocline)"
+      - run: bash tools/test.sh

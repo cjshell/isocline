@@ -36,17 +36,15 @@
 #include "keycodes.h"
 #include "tty.h"
 
+// clang-format off
 /*-------------------------------------------------------------
 Decoding escape sequences to key codes.
-This is a bit tricky there are many variants to encode keys as escape sequences,
-see for example:
+This is a bit tricky there are many variants to encode keys as escape sequences, see for example:
 - <http://www.leonerd.org.uk/hacks/fixterms/>.
--
-<https://en.wikipedia.org/wiki/ANSI_escape_code#CSI_(Control_Sequence_Introducer)_sequences>
+- <https://en.wikipedia.org/wiki/ANSI_escape_code#CSI_(Control_Sequence_Introducer)_sequences>
 - <https://www.xfree86.org/current/ctlseqs.html>
 - <https://vt100.net/docs/vt220-rm/contents.html>
--
-<https://www.ecma-international.org/wp-content/uploads/ECMA-48_5th_edition_june_1991.pdf>
+- <https://www.ecma-international.org/wp-content/uploads/ECMA-48_5th_edition_june_1991.pdf>
 
 Generally, for our purposes we accept a subset of escape sequences as:
 
@@ -65,10 +63,10 @@ where:
   CSI          ::= ESC '['
   SS3          ::= ESC 'O'
 
-In ECMA48 `special? (number (';' modifiers)?)?` is the more liberal
-`[\x30-\x3F]*` but that seems never used for key codes. If the number (vtcode or
-unicode) or the modifiers are not given, we assume these are '1'. We then accept
-the following key sequences:
+In ECMA48 `special? (number (';' modifiers)?)?` is the more liberal `[\x30-\x3F]*`
+but that seems never used for key codes. If the number (vtcode or unicode) or the
+modifiers are not given, we assume these are '1'.
+We then accept the following key sequences:
 
   key ::= ESC                                              # lone ESC
        |  ESC char                                         # Alt+char
@@ -77,24 +75,22 @@ the following key sequences:
        |  ESC 'O' special? '1'     ';' modifiers [A-Za-z]  # SS3 codes
        |  ESC '[' special? unicode ';' modifiers 'u'       # direct unicode code
 
-Moreover, we translate the following special cases that do not fit into the
-above grammar. First we translate away special starter sequences:
+Moreover, we translate the following special cases that do not fit into the above grammar.
+First we translate away special starter sequences:
 ---------------------------------------------------------------------
-  ESC '[' '[' ..      ~>  ESC '[' ..                  # Linux sometimes uses
-extra '[' for CSI ESC '[' 'O' ..      ~>  ESC 'O' ..                  # Linux
-sometimes uses extra '[' for SS3 ESC 'o' ..          ~>  ESC 'O' .. # Eterm:
-ctrl + SS3 ESC '?' ..          ~>  ESC 'O' ..                  # vt52 treated as
-SS3
+  ESC '[' '[' ..      ~>  ESC '[' ..                  # Linux sometimes uses extra '[' for CSI
+  ESC '[' 'O' ..      ~>  ESC 'O' ..                  # Linux sometimes uses extra '[' for SS3
+  ESC 'o' ..          ~>  ESC 'O' ..                  # Eterm: ctrl + SS3
+  ESC '?' ..          ~>  ESC 'O' ..                  # vt52 treated as SS3
 
 And then translate the following special cases into a standard form:
 ---------------------------------------------------------------------
   ESC '[' .. '@'      ~>  ESC '[' '3' '~'             # Del on Mach
   ESC '[' .. '9'      ~>  ESC '[' '2' '~'             # Ins on Mach
-  ESC .. [^@$]        ~>  ESC .. '~'                  # ETerm,xrvt,urxt: ^ =
-ctrl, $ = shift, @ = alt ESC '[' [a-d]       ~>  ESC '[' '1' ';' '2' [A-D]   #
-Eterm shift+<cursor> ESC 'O' [1-9] final ~>  ESC 'O' '1' ';' [1-9] final #
-modifiers as parameter 1 (like on Haiku) ESC '[' [1-9] [^~u] ~>  ESC 'O' '1' ';'
-[1-9] final # modifiers as parameter 1
+  ESC .. [^@$]        ~>  ESC .. '~'                  # ETerm,xrvt,urxt: ^ = ctrl, $ = shift, @ = alt
+  ESC '[' [a-d]       ~>  ESC '[' '1' ';' '2' [A-D]   # Eterm shift+<cursor>
+  ESC 'O' [1-9] final ~>  ESC 'O' '1' ';' [1-9] final # modifiers as parameter 1 (like on Haiku)
+  ESC '[' [1-9] [^~u] ~>  ESC 'O' '1' ';' [1-9] final # modifiers as parameter 1
 
 The modifier keys are encoded as "(modifiers-1) & mask" where the
 shift mask is 0x01, alt 0x02 and ctrl 0x04. Therefore:
@@ -151,10 +147,7 @@ SS3:   ESC 'O' 1 ';' modifiers [A-Za-z]
   M: \x0A '\n'   Z: shift+Tab    m: '-'       z:
 
 -------------------------------------------------------------*/
-
-//-------------------------------------------------------------
-// Decode escape sequences
-//-------------------------------------------------------------
+// clang-format on
 
 static code_t esc_decode_vt(uint32_t vt_code) {
     switch (vt_code) {
@@ -347,10 +340,6 @@ static code_t esc_decode_ss3(uint8_t ss3_code) {
 
 static code_t esc_decode_mouse_event(tty_t* tty, uint32_t mouse_code, uint32_t mouse_column,
                                      uint32_t mouse_row, bool is_release, code_t* modifiers) {
-    if (tty == NULL || modifiers == NULL) {
-        return KEY_NONE;
-    }
-
     if (mouse_code & 0x04U) {
         *modifiers |= KEY_MOD_SHIFT;
     }
@@ -411,9 +400,7 @@ static bool tty_read_csi_num(tty_t* tty, uint8_t* ppeek, uint32_t* num, long esc
         count++;
         i = 10 * i + digit;
         if (!tty_readc_noblock(tty, ppeek, esc_timeout)) {
-            if (count > 0) {
-                *num = i;
-            }
+            *num = i;
             *ppeek = 0;
             return false;
         }
@@ -429,8 +416,9 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
     // /* = SS3 */
 
     // check for extra starter '[' (Linux sends ESC [ [ 15 ~  for F5 for
-    // example)
-    if (c1 == '[' && strchr("[Oo", (char)peek) != NULL) {
+    // example). ESC [ O is a complete focus-out report, so 'O' is not a starter:
+    // reading past it would consume the next key.
+    if (c1 == '[' && peek == '[') {
         uint8_t cx = peek;
         if (tty_readc_noblock(tty, &peek, esc_timeout)) {
             c1 = cx;
@@ -459,11 +447,11 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
 
     // "special" characters ('?' is used for private sequences)
     uint8_t special = 0;
-    if (strchr(":<=>?", (char)peek) != NULL) {
+    if (peek != 0 && strchr(":<=>?", (char)peek) != NULL) {
         special = peek;
         if (!tty_readc_noblock(tty, &peek, esc_timeout)) {
-            tty_cpush_char(tty, special);            // recover
-            return (key_unicode(c1) | KEY_MOD_ALT);  // Alt+<anychar>
+            tty_cpush_char(tty, special);               // recover
+            return (ic_key_unicode(c1) | KEY_MOD_ALT);  // Alt+<anychar>
         }
     }
 
@@ -502,8 +490,9 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
     uint8_t final = peek;
     code_t modifiers = mods0;
 
-    debug_msg("tty: escape sequence: ESC %c %c %d;%d;%d %c\n", c1, (special == 0 ? '_' : special),
-              num1, num2, num3, final);
+    debug_msg("tty: escape sequence: ESC %c %c %lu;%lu;%lu %c\n", c1,
+              (special == 0 ? '_' : special), (unsigned long)num1, (unsigned long)num2,
+              (unsigned long)num3, final);
 
     // Adjust special cases into standard ones.
     if ((final == '@' || final == '9') && c1 == '[' && num1 == 1) {
@@ -564,27 +553,27 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
         code = esc_decode_mouse_event(tty, num1, num2, num3, final == 'm', &modifiers);
     } else if (c1 == '[' && special == 0 && final == 'I') {
         code = KEY_EVENT_FOCUS_IN;
+        tty_set_focus_lost(tty, false);
     } else if (c1 == '[' && special == 0 && final == 'O') {
         code = KEY_EVENT_FOCUS_OUT;
+        tty_set_focus_lost(tty, true);
     } else if (final == '~') {
         // vt codes
         code = esc_decode_vt(num1);
     } else if (c1 == '[' && final == 'u') {
-        // unicode
-        code = key_unicode(num1);
+        // unicode; larger values would alias internal event codes such as paste end.
+        code = num1 <= KEY_UNICODE_MAX ? ic_key_unicode(num1) : KEY_NONE;
     } else if (c1 == 'O' && ((final >= 'A' && final <= 'Z') || (final >= 'a' && final <= 'z'))) {
         // ss3
         code = esc_decode_ss3(final);
     } else if (num1 == 1 && final >= 'A' && final <= 'Z') {
         // xterm
         code = esc_decode_xterm(final);
-    } else if (c1 == '[' && final == 'R') {
-        // cursor position
-        code = KEY_NONE;
     }
 
     if (code == KEY_NONE && final != 'R') {
-        debug_msg("tty: ignore escape sequence: ESC %c %zu;%zu %c\n", c1, num1, num2, final);
+        debug_msg("tty: ignore escape sequence: ESC %c %lu;%lu %c\n", c1, (unsigned long)num1,
+                  (unsigned long)num2, final);
     }
     return (code != KEY_NONE ? (code | modifiers) : KEY_NONE);
 }
@@ -653,7 +642,7 @@ ic_private code_t tty_read_esc(tty_t* tty, long esc_initial_timeout, long esc_ti
             // A new escape starts the next key, not an SS3 continuation.
             // Preserve it so queued Alt+O followed by e.g. F4 decodes as two keys.
             tty_cpush_char(tty, peek);
-            return (key_unicode(c1) | KEY_MOD_ALT | mods);
+            return (ic_key_unicode(c1) | KEY_MOD_ALT | mods);
         }
         if (c1 == 'o') {
             // ETerm uses this for ctrl+<cursor>
@@ -674,5 +663,5 @@ ic_private code_t tty_read_esc(tty_t* tty, long esc_initial_timeout, long esc_ti
 
 alt:
     // Alt+<char>
-    return (key_unicode(peek) | KEY_MOD_ALT);  // ESC <anychar>
+    return (ic_key_unicode(peek) | KEY_MOD_ALT);  // ESC <anychar>
 }

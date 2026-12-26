@@ -11,6 +11,7 @@
 
 # Generated binaries and libraries
 /example
+/history.txt
 /test_colors
 /libisocline.a
 

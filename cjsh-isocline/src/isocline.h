@@ -43,10 +43,14 @@ extern "C" {
 #include "keybinding/keybindings.h"
 #include "keybinding/keycodes.h"
 
-/// Token returned from ic_readline* when Ctrl+C is pressed with an empty buffer.
+/// Token returned from ic_readline_with_status* when Ctrl+C is pressed with an empty buffer.
 #define IC_READLINE_TOKEN_CTRL_C "<CTRL+C>"
-/// Token returned from ic_readline* when Ctrl+D is pressed with an empty buffer (EOF).
+/// Token returned from ic_readline_with_status* when Ctrl+D is pressed with an empty buffer (EOF).
 #define IC_READLINE_TOKEN_CTRL_D "<CTRL+D>"
+/// Delay for one deferred status callback, in milliseconds.
+#define IC_STATUS_MESSAGE_DEBOUNCE_MS 80
+/// Minimum buffer size for deferred status callbacks, in bytes.
+#define IC_STATUS_MESSAGE_DEBOUNCE_MIN_BYTES 256
 
 /// Structured disposition reported by ic_readline_with_status().
 typedef enum ic_readline_disposition_e {
@@ -67,8 +71,7 @@ typedef enum ic_readline_disposition_e {
 /// Structured readline return value that includes terminal state metadata.
 typedef struct ic_readline_result_s {
     /// Heap-allocated input buffer returned by readline; free with ic_free().
-    /// This can contain IC_READLINE_TOKEN_CTRL_C / IC_READLINE_TOKEN_CTRL_D for
-    /// compatibility with ic_readline().
+    /// This can contain IC_READLINE_TOKEN_CTRL_C / IC_READLINE_TOKEN_CTRL_D.
     char* input;
     /// Structured return disposition for this readline cycle.
     ic_readline_disposition_t disposition;
@@ -99,7 +102,6 @@ Contents:
 - \ref helper
 - \ref completex
 - \ref term
-- \ref async
 - \ref alloc
 */
 
@@ -107,10 +109,8 @@ Contents:
 /// The basic readline interface.
 /// \{
 
-/// Isocline version: 102 = 1.0.2.
-#define IC_VERSION (104)
-
-/// Read input from the user using rich editing abilities.
+/// Read input from the user using rich editing abilities, and return structured
+/// status metadata alongside the optional input text.
 /// @param prompt_text   The prompt text, can be NULL for the default ("").
 ///   The displayed prompt becomes `prompt_text` followed by the `prompt_marker`
 ///   ("> ").
@@ -119,11 +119,10 @@ Contents:
 ///   input reaches this text, it will be overridden.
 /// @param initial_input Optional initial buffer contents. Pass NULL to start
 ///   with an empty buffer.
-/// @returns the heap allocated input on success, which should be `free`d by the
-/// caller.
-///   Returns NULL on error. When the user presses ctrl+d or ctrl+c on an empty
-///   buffer the function returns the tokens `IC_READLINE_TOKEN_CTRL_D` and
-///   `IC_READLINE_TOKEN_CTRL_C` respectively so callers can react accordingly.
+/// @returns A structured result. If `result.input` is non-NULL it must be
+///   released with ic_free(). `result.input` is NULL on error. When the user
+///   presses ctrl+d or ctrl+c on an empty buffer, `result.input` holds the
+///   tokens `IC_READLINE_TOKEN_CTRL_D` and `IC_READLINE_TOKEN_CTRL_C`.
 ///
 /// If the standard input (`stdin`) has no editing capability
 /// (like a dumb terminal (e.g. `TERM`=`dumb`), running in a debugger, a pipe or
@@ -132,16 +131,6 @@ Contents:
 /// ic_set_prompt_marker(), \a ic_style_def()
 ///
 /// @see ic_set_prompt_marker(), ic_style_def()
-char* ic_readline(const char* prompt_text, const char* inline_right_text,
-                  const char* initial_input);
-
-/// Read input from the user and return structured status metadata alongside
-/// the optional input text.
-/// @param prompt_text Same as ic_readline().
-/// @param inline_right_text Same as ic_readline().
-/// @param initial_input Same as ic_readline().
-/// @returns A structured result. If `result.input` is non-NULL it must be
-///          released with ic_free().
 ic_readline_result_t ic_readline_with_status(const char* prompt_text, const char* inline_right_text,
                                              const char* initial_input);
 
@@ -152,12 +141,10 @@ ic_readline_result_t ic_readline_with_status_at_cursor(const char* prompt_text,
                                                        const char* initial_input,
                                                        size_t initial_cursor_pos);
 
-/// Convert an ic_readline_disposition_t into a stable lowercase string.
-/// Returns one of: "submit", "interrupt", "eof", "stop", "idle", "error".
-const char* ic_readline_disposition_name(ic_readline_disposition_t disposition);
-
 /// Queue a single key event so it is processed before the next read.
 /// Returns `false` if the readline environment is not yet initialized.
+/// After the environment exists, you can call this from another thread.
+/// Do not call it from a signal handler. It takes a lock.
 bool ic_push_key_event(ic_keycode_t key);
 
 /// Notify isocline that the terminal resized.
@@ -168,6 +155,10 @@ void ic_notify_resize(void);
 /// Safe to call from a POSIX signal handler; preserves errno. Events are coalesced
 /// and deferred until an open menu or bracketed paste finishes.
 void ic_notify_readline(void);
+
+/// Return a number that changes each time the editor reads a key or event.
+/// Returns 0 when no terminal input exists. Completers use it to tell key presses apart.
+unsigned long ic_key_serial(void);
 
 typedef void(ic_readline_event_fun_t)(void* arg);
 /// The callback runs on the readline thread and may queue notifications. It must
@@ -296,8 +287,9 @@ void ic_set_check_for_continuation_or_return_callback(
 
 /// Controls when the built-in status hint line (the underlined control hints) is displayed.
 /// - `IC_STATUS_HINT_OFF`: never show the built-in hints.
-/// - `IC_STATUS_HINT_NORMAL`: show only when both the input buffer and the status line are empty.
-/// - `IC_STATUS_HINT_TRANSIENT`: show whenever the status line has no other content (default).
+/// - `IC_STATUS_HINT_NORMAL`: show only when both the input buffer and the status line are empty
+/// (default).
+/// - `IC_STATUS_HINT_TRANSIENT`: show whenever the status line has no other content.
 /// - `IC_STATUS_HINT_PERSISTENT`: always show and prepend the hints above other status messages.
 typedef enum ic_status_hint_mode_e {
     IC_STATUS_HINT_OFF = 0,
@@ -312,11 +304,20 @@ ic_status_hint_mode_t ic_set_status_hint_mode(ic_status_hint_mode_t mode);
 /// Get the current status hint rendering mode.
 ic_status_hint_mode_t ic_get_status_hint_mode(void);
 
+/// Show the status line below menus. The default is off.
+/// Return the previous setting.
+bool ic_enable_status_line_under_menu(bool enable);
+
+/// Return whether the editor shows the status line below menus.
+bool ic_status_line_under_menu_is_enabled(void);
+
 /// Mouse capture behavior for readline sessions.
 /// - `IC_MOUSE_CLICKING_DISABLED`: never capture mouse events, including in menus.
 /// - `IC_MOUSE_CLICKING_SIMPLE`: start with mouse capture enabled; only manual toggle changes it.
-/// - `IC_MOUSE_CLICKING_SMART`: start enabled and auto-suspend on wheel input or selection starts
-///   above the editor, in prompt/gutter cells, in status/helper rows, or on left-button dragging;
+/// - `IC_MOUSE_CLICKING_SMART`: start enabled and auto-suspend on wheel input outside a scrollable
+///   input viewport, upward wheel input when the cursor is on the first input row, or selection
+///   starts above the editor, in prompt/gutter cells, in status/helper rows, or on left-button
+///   dragging;
 ///   then auto-resume on a reported left-button release or keyboard/focus-in input. Resuming on
 ///   release preserves the display until the next click/key. Disabling capture also stops release
 ///   reports, so resuming on release is best-effort; keyboard input remains the portable fallback.
@@ -345,28 +346,20 @@ ic_mouse_clicking_mode_t ic_get_mouse_clicking_mode(void);
 bool ic_push_key_sequence(const ic_keycode_t* keys, size_t count);
 
 /// Queue raw terminal bytes (including escape sequences) for processing.
-/// Returns `false` if the readline environment is not yet initialized.
+/// The bytes are read in order, after bytes queued earlier and before new terminal input.
+/// Returns `false` if the readline environment is not yet initialized or allocation fails.
+/// On `false`, no bytes are queued.
 bool ic_push_raw_input(const uint8_t* data, size_t length);
 
-/// Callback that decides if isocline may opportunistically capture currently
-/// queued terminal input for typeahead.
-/// Return true to allow capture, or false to leave stdin untouched.
-typedef bool(ic_typeahead_capture_allowed_fun_t)(void* arg);
+/// Read the next decoded key event from the terminal within `timeout_ms` milliseconds.
+/// Return `true` and store the key in `out_key` when a key arrives before timeout.
+bool ic_read_next_key_timeout(long timeout_ms, ic_keycode_t* out_key);
 
 /// Enable or disable typeahead buffering. Returns the previous enabled state.
 /// When enabled, isocline can capture bytes already queued on stdin and seed
 /// the next readline session with them. A captured carriage return is replayed
 /// as Return (submit), while a captured line feed retains Ctrl+J behavior.
 bool ic_enable_typeahead(bool enable);
-
-/// Returns true when typeahead buffering is enabled.
-bool ic_typeahead_is_enabled(void);
-
-/// Set a callback used to gate opportunistic typeahead capture.
-/// Shells can use this to avoid stealing input while a foreground job owns
-/// stdin. Pass NULL to allow capture whenever typeahead is enabled.
-void ic_set_typeahead_capture_allowed_callback(ic_typeahead_capture_allowed_fun_t* callback,
-                                               void* arg);
 
 /// Capture currently queued terminal input into isocline's typeahead buffer.
 /// Returns true when any bytes were captured.
@@ -375,16 +368,24 @@ bool ic_typeahead_capture_available_input(void);
 /// Clear all pending typeahead state.
 void ic_typeahead_clear(void);
 
-/// Read heredoc content with full editing capabilities.
-/// Reads lines from the user until the specified delimiter is encountered on a line by itself.
-/// Each line is read with full isocline editing capabilities (history, completion, etc.).
-/// The delimiter line is NOT included in the returned content.
-/// @param delimiter The heredoc delimiter string (e.g., "EOF").
-/// @param strip_tabs If true, leading tabs are stripped from each line (for <<- syntax).
-/// @returns A heap-allocated string containing all heredoc lines joined with newlines,
-///          or NULL on error/cancellation. The caller must free() the result.
-///          If ctrl-C or ctrl-D is pressed, returns NULL.
-char* ic_read_heredoc(const char* delimiter, bool strip_tabs);
+/// Discard queued typeahead. Return true if this function discards typeahead.
+bool ic_typeahead_discard(void);
+
+/// Modal Vi editing submodes.
+typedef enum ic_vi_mode_e {
+    IC_VI_MODE_INSERT = 0,
+    IC_VI_MODE_NORMAL = 1,
+} ic_vi_mode_t;
+
+/// Enable or disable opt-in modal Vi editing (disabled by default).
+/// Returns the previous enabled state.
+bool ic_enable_vi_mode(bool enable);
+
+/// Return whether modal Vi editing is enabled.
+bool ic_vi_mode_is_enabled(void);
+
+/// Return the active Vi submode during readline, or IC_VI_MODE_INSERT otherwise.
+ic_vi_mode_t ic_get_vi_mode(void);
 
 /// Set the current input buffer to the specified string.
 /// This function can only be called while a readline operation is active.
@@ -415,19 +416,20 @@ bool ic_set_cursor_pos(size_t pos);
 bool ic_request_submit(void);
 
 /// Preserve the current prompt and input as terminal output, then continue the
-/// active readline operation on a fresh copy of the same prompt.
+/// active readline operation on a fresh copy of the same prompt. Optionally redraw the prompt
+/// being preserved before advancing. The fresh editable prompt restores the prompt and right
+/// prompt that were active before this call.
 /// @param new_buffer Buffer for the fresh prompt. Pass NULL for an empty buffer.
-/// @returns true if the editor was advanced, false if no readline operation is active.
-bool ic_current_loop_advance(const char* new_buffer);
-
-/// Like ic_current_loop_advance(), but optionally redraw the prompt being preserved before
-/// advancing. The fresh editable prompt restores the prompt and right prompt that were active
-/// before this call.
 /// @param preserved_prompt Replacement prompt for the preserved input, or NULL to keep it.
 /// @param preserved_inline_right Replacement right prompt for the preserved input, or NULL to
 /// keep it. Pass an empty string to clear it.
+/// @returns true if the editor was advanced, false if no readline operation is active.
 bool ic_current_loop_advance_with_prompt(const char* new_buffer, const char* preserved_prompt,
                                          const char* preserved_inline_right);
+
+/// Update the status message in the active editor without clearing the prompt.
+/// @returns true if an editor is active, false otherwise.
+bool ic_current_loop_refresh_status(void);
 
 bool ic_current_loop_reset(const char* new_buffer, const char* new_prompt,
                            const char* new_inline_right);
@@ -440,42 +442,8 @@ bool ic_current_loop_reset(const char* new_buffer, const char* new_prompt,
 /// markup](https://github.com/daanx/isocline#bbcode-format).
 /// \{
 
-/// Print to the terminal while respection bbcode markup.
-/// Any unclosed tags are closed automatically at the end of the print.
-/// For example:
-/// ```
-/// ic_print("[b]bold, [i]bold and italic[/i], [red]red and bold[/][/b]
-/// default."); ic_print("[b]bold[/], [i b]bold and italic[/], [yellow on
-/// blue]yellow on blue background"); ic_style_add("em","i color=#888800");
-/// ic_print("[em]emphasis");
-/// ```
-/// Properties that can be assigned are:
-/// * `color=` _clr_, `bgcolor=` _clr_: where _clr_ is either a hex value
-/// `#`RRGGBB or `#`RGB, a
-///    standard HTML color name, or an ANSI palette name, like `ansi-maroon`,
-///    `ansi-default`, etc.
-/// * `bold`,`italic`,`reverse`,`underline`: can be `on` or `off`.
-/// * everything else is a style; all HTML and ANSI color names are also a style
-/// (so we can just use `red`
-///   instead of `color=red`, or `on red` instead of `bgcolor=red`), and there
-///   are the `b`, `i`, `u`, and `r` styles for bold, italic, underline, and
-///   reverse.
-///
-/// See [here](https://github.com/daanx/isocline#bbcode-format) for a
-/// description of the full bbcode format.
-void ic_print(const char* s);
-
 /// Print with bbcode markup ending with a newline.
-/// @see ic_print()
 void ic_println(const char* s);
-
-/// Print formatted with bbcode markup.
-/// @see ic_print()
-void ic_printf(const char* fmt, ...);
-
-/// Print formatted with bbcode markup.
-/// @see ic_print
-void ic_vprintf(const char* fmt, va_list args);
 
 /// Define or redefine a style.
 /// @param style_name The name of the style.
@@ -483,13 +451,6 @@ void ic_vprintf(const char* fmt, va_list args);
 ///   other styles. This is very useful to theme the output of a program
 ///   by assigning standard styles like `em` or `warning` etc.
 void ic_style_def(const char* style_name, const char* fmt);
-
-/// Start a global style that is only reset when calling a matching
-/// ic_style_close().
-void ic_style_open(const char* fmt);
-
-/// End a global style.
-void ic_style_close(void);
 
 /// \}
 
@@ -500,15 +461,28 @@ void ic_style_close(void);
 /// Readline input history.
 /// \{
 
+#define IC_HISTORY_MAX_ENTRIES 5000
+
 /// Enable history.
 /// Use a \a NULL filename to not persist the history. Use -1 for max_entries to
-/// get the default (200).
+/// select the default (200). Values above IC_HISTORY_MAX_ENTRIES use that limit.
 void ic_set_history(const char* fname, long max_entries);
 
-/// Remove the last entry in the history.
-/// The last returned input from ic_readline() is automatically added to the
-/// history; this function removes it.
-void ic_history_remove_last(void);
+/// Set the maximum number of records in the history file. Call it before ic_set_history().
+/// Use -1 for no limit. Without this call, the file has the same limit as the editor.
+/// A load and ic_history_apply_file_limit() remove the oldest records past the limit. Between
+/// them, the file can hold more records: a quarter of the limit, and the entries of the editor.
+void ic_set_history_file_limit(long max_records);
+
+/// Remove the oldest records past the file limit, for example at the end of a session.
+void ic_history_apply_file_limit(void);
+
+/// Remove `count` entries from the history file `fname`, or from the history of the editor when
+/// `fname` is NULL. `index` counts back from the newest entry, which is 0, and skips empty entries.
+/// The function removes the entry at `index` and the `count` - 1 entries before it.
+/// The history of the editor follows ic_enable_history_duplicates(). A file shows all records.
+/// Returns false, and removes nothing, when an entry does not exist or cannot be removed.
+bool ic_history_remove_at(const char* fname, long index, long count);
 
 /// Clear the history.
 void ic_history_clear(void);
@@ -527,8 +501,6 @@ void ic_history_add_with_metadata(const char* entry, const ic_history_metadata_t
 
 /// Add an entry to the history
 void ic_history_add(const char* entry);
-/// Force save in-memory history to the history file.
-void ic_history_save(void);
 
 /// Decode one persisted history entry without trimming it. The output buffer must have
 /// room for encoded_length + 1 bytes and may be the same buffer as encoded.
@@ -569,15 +541,6 @@ typedef void(ic_completer_fun_t)(ic_completion_env_t* cenv, const char* prefix);
 void ic_set_default_completer(ic_completer_fun_t* completer, void* arg);
 
 /// In a completion callback (usually from ic_complete_word()), use this
-/// function to add a completion. (the completion string is copied by isocline
-/// and do not need to be preserved or allocated).
-///
-/// Returns `true` if the callback should continue trying to find more possible
-/// completions. If `false` is returned, the callback should try to return and
-/// not add more completions (for improved latency).
-bool ic_add_completion(ic_completion_env_t* cenv, const char* completion);
-
-/// In a completion callback (usually from ic_complete_word()), use this
 /// function to add a completion. The `display` is used to display the
 /// completion in the completion menu, and `help` is displayed for hints for
 /// example. Both can be `NULL` for the default. (all are copied by isocline and
@@ -588,29 +551,6 @@ bool ic_add_completion(ic_completion_env_t* cenv, const char* completion);
 /// not add more completions (for improved latency).
 bool ic_add_completion_ex(ic_completion_env_t* cenv, const char* completion, const char* display,
                           const char* help);
-
-/// In a completion callback (usually from ic_complete_word()), use this
-/// function to add a completion with source information. The `display` is used
-/// to display the completion in the completion menu, `help` is displayed for
-/// hints, and `source` indicates where the completion came from (e.g.,
-/// "history", "file", "command"). All parameters can be `NULL` for the default.
-/// (all are copied by isocline and do not need to be preserved or allocated).
-///
-/// Returns `true` if the callback should continue trying to find more possible
-/// completions. If `false` is returned, the callback should try to return and
-/// not add more completions (for improved latency).
-bool ic_add_completion_ex_with_source(ic_completion_env_t* cenv, const char* completion,
-                                      const char* display, const char* help, const char* source);
-
-/// In a completion callback (usually from ic_complete_word()), use this
-/// function to add completions. The `completions` array should be terminated
-/// with a NULL element, and all elements are added as completions if they start
-/// with `prefix`.
-///
-/// Returns `true` if the callback should continue trying to find more possible
-/// completions. If `false` is returned, the callback should try to return and
-/// not add more completions (for improved latency).
-bool ic_add_completions(ic_completion_env_t* cenv, const char* prefix, const char** completions);
 
 /// Complete a filename.
 /// Complete a filename given a semi-colon separated list of root directories
@@ -640,22 +580,20 @@ typedef bool(ic_is_char_class_fun_t)(const char* s, long len);
 /// current _word_. Almost all user provided completers should use this
 /// function. If `is_word_char` is NULL, the default `&ic_char_is_nonseparator`
 /// is used. The `prefix` passed to `fun` is modified to only contain the
-/// current word, and any results from `ic_add_completion` are automatically
+/// current word, and any results from `ic_add_completion_ex` are automatically
 /// adjusted to replace that part. For example, on the input "hello w", a the
 /// user `fun` only gets `w` and can just complete with "world" resulting in
 /// "hello world" without needing to consider `delete_before` etc.
-/// @see ic_complete_qword() for completing quoted and escaped tokens.
+/// @see ic_complete_qword_ex() for completing quoted and escaped tokens.
 void ic_complete_word(ic_completion_env_t* cenv, const char* prefix, ic_completer_fun_t* fun,
                       ic_is_char_class_fun_t* is_word_char);
 
 /// Complete a quoted _word_.
 /// Calls the user provided function `fun` to complete while taking
-/// care of quotes and escape characters. Almost all user provided completers
-/// should use this function. The `prefix` passed to `fun` is modified to be
-/// unquoted and unescaped, and any results from `ic_add_completion` are
-/// automatically quoted and escaped again. For example, completing `hello
-/// world`, the `fun` always just completes `hel` or `hello w` to `hello world`,
-/// but depending on user input, it will complete as:
+/// care of quotes and escape characters. The `prefix` passed to `fun` is
+/// unquoted and unescaped, and any results from `ic_add_completion_ex` are
+/// quoted and escaped again. For example, if `fun` completes `hel` or
+/// `hello w` to `hello world`, the input completes as:
 /// ```
 /// hel        -->  hello\ world
 /// hello\ w   -->  hello\ world
@@ -663,22 +601,11 @@ void ic_complete_word(ic_completion_env_t* cenv, const char* prefix, ic_complete
 /// "hel       -->  "hello world"
 /// "hello w   -->  "hello world"
 /// ```
-/// with proper quotes and escapes.
-/// If `is_word_char` is NULL, the default `&ic_char_is_nonseparator` is used.
-/// @see ic_complete_quoted_word() to customize the word boundary, quotes etc.
-void ic_complete_qword(ic_completion_env_t* cenv, const char* prefix, ic_completer_fun_t* fun,
-                       ic_is_char_class_fun_t* is_word_char);
-
-/// Complete a _word_.
-/// Calls the user provided function `fun` to complete while taking
-/// care of quotes and escape characters. Almost all user provided completers
-/// should use this function. The `is_word_char` is a set of characters that are
-/// part of a "word". Use NULL for the default (`&ic_char_is_nonseparator`). The
-/// `escape_char` is the escaping character, usually `\` but use 0 to not have
-/// escape characters. The `quote_chars` define the quotes, use NULL for the
-/// default `"\'\""` quotes.
-/// @see ic_complete_word() which uses the default values for `non_word_chars`,
-/// `quote_chars` and `\` for escape characters.
+/// The `is_word_char` is a set of characters that are part of a "word". Use
+/// NULL for the default (`&ic_char_is_nonseparator`). The `escape_char` is the
+/// escaping character, usually `\` but use 0 to not have escape characters.
+/// The `quote_chars` define the quotes, use NULL for the default `"\'\""`
+/// quotes.
 void ic_complete_qword_ex(ic_completion_env_t* cenv, const char* prefix, ic_completer_fun_t fun,
                           ic_is_char_class_fun_t* is_word_char, char escape_char,
                           const char* quote_chars);
@@ -706,17 +633,11 @@ void ic_set_default_highlighter(ic_highlight_fun_t* highlighter, void* arg);
 /// Set the style of characters starting at position `pos`.
 void ic_highlight(ic_highlight_env_t* henv, long pos, long count, const char* style);
 
-/// Experimental: Convenience callback for a function that highlights `s` using
-/// bbcode's. The returned string should be allocated and is free'd by the
-/// caller.
-typedef char*(ic_highlight_format_fun_t)(const char* s, void* arg);
+/// Return true if the byte range [start, end) intersects the displayed input.
+bool ic_highlight_is_visible(const ic_highlight_env_t* henv, long start, long end);
 
-/// Experimental: Convenience function for highlighting with bbcodes.
-/// Can be called in a `ic_highlight_fun_t` callback to colorize the `input`
-/// using the the provided `formatted` input that is the styled `input` with
-/// bbcodes. The content of `formatted` without bbcode tags should match `input`
-/// exactly.
-void ic_highlight_formatted(ic_highlight_env_t* henv, const char* s, const char* fmt);
+/// Exclude one character from automatic brace matching.
+void ic_highlight_brace_skip(ic_highlight_env_t* henv, long pos);
 
 /// \}
 
@@ -730,7 +651,7 @@ void ic_highlight_formatted(ic_highlight_env_t* henv, const char* s, const char*
 /// Read input from the user using rich editing abilities,
 /// using a particular completion function and highlighter for this call only.
 /// both can be NULL in which case the defaults are used.
-/// @see ic_readline(), ic_set_prompt_marker(), ic_set_default_completer(),
+/// @see ic_readline_with_status(), ic_set_prompt_marker(), ic_set_default_completer(),
 /// ic_set_default_highlighter().
 char* ic_readline_ex(const char* prompt_text, ic_completer_fun_t* completer, void* completer_arg,
                      ic_highlight_fun_t* highlighter, void* highlighter_arg);
@@ -750,33 +671,17 @@ char* ic_readline_ex(const char* prompt_text, ic_completer_fun_t* completer, voi
 /// `prompt_marker`.
 void ic_set_prompt_marker(const char* prompt_marker, const char* cprompt_marker);
 
-/// Get the current prompt marker.
-const char* ic_get_prompt_marker(void);
-
-/// Get the current continuation prompt marker.
-const char* ic_get_continuation_prompt_marker(void);
-
 /// Set or clear the marker used when preserving partial pre-prompt output.
 /// Pass NULL to restore the built-in default marker.
 void ic_set_prompt_eol_mark(const char* eol_mark);
-
-/// Get the current partial-line marker override.
-/// Returns NULL when the built-in default marker is active.
-const char* ic_get_prompt_eol_mark(void);
 
 /// Set the prompt shown while fuzzy-searching history.
 /// Pass NULL to restore the default ("history search: ").
 void ic_set_history_search_prompt(const char* prompt_text);
 
-/// Get the current history search prompt.
-const char* ic_get_history_search_prompt(void);
-
 /// Set the prompt shown while searching the command palette.
 /// Pass NULL to restore the default ("command palette: ").
 void ic_set_command_palette_prompt(const char* prompt_text);
-
-/// Get the current command palette prompt.
-const char* ic_get_command_palette_prompt(void);
 
 /// Disable or enable multi-line input (enabled by default).
 /// Returns the previous setting.
@@ -815,6 +720,18 @@ bool ic_enable_history_fuzzy_case_sensitive(bool enable);
 /// Report whether the fuzzy history search menu currently matches case-sensitively.
 bool ic_history_fuzzy_search_is_case_sensitive(void);
 
+/// Set the preview limit in terminal rows. Use 0 to disable the preview.
+/// Use SIZE_MAX to let the available terminal space set the limit.
+/// Return the previous limit.
+size_t ic_set_history_preview_lines(size_t lines);
+/// Return the current preview limit.
+size_t ic_get_history_preview_lines(void);
+
+/// Expand the metadata tag for the selected history result (default: true).
+/// Return the previous setting.
+bool ic_enable_history_tag_expansion(bool enable);
+bool ic_history_tag_expansion_is_enabled(void);
+
 /// Scope interactive history recall to the directory supplied by the host (default: false).
 /// Entries without cwd metadata are excluded while scoped. Returns the previous setting.
 bool ic_enable_history_directory(bool enable);
@@ -837,6 +754,30 @@ bool ic_set_history_directory(const char* directory);
 /// Test decoded cwd metadata against the active scope (for host-provided history completions).
 bool ic_history_matches_directory(const char* directory);
 
+/// Read-only view of one cached history entry.
+typedef struct ic_history_record_view_s {
+    const char* command;
+    const char* cwd;
+    const char* timestamp;
+    const char* frequency;
+    const char* code;
+} ic_history_record_view_t;
+
+/// Callback invoked for each visited history entry. Return false to stop early.
+typedef bool(ic_history_visit_fun_t)(const ic_history_record_view_t* record, void* arg);
+
+/// Visit the editor's cached history entries without re-reading the file when unchanged.
+/// Returns false when history is unavailable or cannot be refreshed.
+bool ic_history_visit_entries(ic_history_visit_fun_t* visitor, void* arg, bool newest_first);
+
+/// Return the number of newest records that readers keep from the history file `fname`, as its
+/// last writer recorded it. Older records can stay in the file until a rewrite removes them.
+/// Returns -1 when the limit is unknown, for example for a file that an older version wrote.
+long ic_history_file_limit(const char* fname);
+
+/// Return the resolved history filename currently configured in isocline, or NULL if unset.
+const char* ic_history_get_filename(void);
+
 /// History search menu sort arrangements.
 typedef enum ic_history_search_sort_e {
     /// Sort matches by the most recent time the command was run.
@@ -851,13 +792,6 @@ typedef enum ic_history_search_sort_e {
     IC_HISTORY_SEARCH_SORT_METADATA_DESC = 4,
 } ic_history_search_sort_t;
 
-/// Configure the default fuzzy history search sort.
-/// For metadata modes, `metadata_key` names any built-in or custom metadata key.
-/// Missing metadata values sort after present values. Metadata values sort
-/// numerically when both values are valid integers, otherwise lexicographically.
-/// Returns false if the mode or metadata key is invalid.
-bool ic_set_history_search_sort(ic_history_search_sort_t sort, const char* metadata_key);
-
 /// Return the current default fuzzy history search sort.
 /// If `metadata_key` is not NULL, it receives the configured metadata key for
 /// metadata modes, or NULL for non-metadata modes. The returned key is owned by
@@ -871,11 +805,16 @@ bool ic_enable_auto_tab(bool enable);
 /// Return the current setting without changing it.
 bool ic_auto_tab_is_enabled(void);
 
-/// Disable or enable preview of a completion selection (enabled by default)
-/// Returns the previous setting.
+/// Show the selected completion in the input buffer when enabled (default: false).
+/// Return the previous setting.
 bool ic_enable_completion_preview(bool enable);
-/// Return the current setting without changing it.
-bool ic_completion_preview_is_enabled(void);
+
+/// Set the preview limit in terminal rows. Use 0 to disable the preview.
+/// Use SIZE_MAX to let the available terminal space set the limit.
+/// Return the previous limit.
+size_t ic_set_completion_preview_lines(size_t lines);
+/// Return the current preview limit.
+size_t ic_get_completion_preview_lines(void);
 
 /// Show an unselected completion menu while editing (disabled by default).
 /// Tab completes a single match immediately; with multiple matches it activates the menu
@@ -953,6 +892,13 @@ size_t ic_set_multiline_max_line_count(size_t line_count);
 /// Get the current maximum number of visible input rows for multiline editing.
 size_t ic_get_multiline_max_line_count(void);
 
+/// Show the full command when the user submits it. The default is enabled.
+/// Returns the previous setting.
+bool ic_enable_multiline_expand_on_submit(bool enable);
+
+/// Return the current setting.
+bool ic_multiline_expand_on_submit_is_enabled(void);
+
 /// Configure the symmetric scroll margin for multiline input and menus. The editor retains up to
 /// this many existing rows below the cursor or selection when moving down and above it when moving
 /// up. The default is 3. Blank rows are never inserted to satisfy the margin. A value of 0 disables
@@ -979,6 +925,15 @@ size_t ic_get_completion_menu_max_line_count(void);
 size_t ic_get_history_menu_max_line_count(void);
 size_t ic_get_command_palette_max_line_count(void);
 size_t ic_get_custom_menu_max_line_count(void);
+
+/// Enable or disable scrollbars for input viewports and menus. (enabled by default)
+/// A scrollbar appears only when content exceeds the visible rows, including input clipped by
+/// the multiline line limit, terminal height, or helper/menu rows. Disabling it keeps scrolling
+/// and keyboard navigation available. Returns the previous setting.
+bool ic_enable_scrollbars(bool enable);
+
+/// Returns whether input and menu scrollbars are enabled.
+bool ic_scrollbars_are_enabled(void);
 
 /// Enable or disable line numbers in multiline input mode. (enabled by default)
 /// When enabled, each line will be prefixed with a line number (e.g., "2| ", "3| ", etc.).
@@ -1029,6 +984,12 @@ bool ic_enable_current_line_number_highlight(bool enable);
 /// Returns whether current line number highlighting is enabled.
 bool ic_current_line_number_highlight_is_enabled(void);
 
+/// Keep input words together when they fit on the next row. The default is off.
+/// Return the previous setting.
+bool ic_enable_word_wrap(bool enable);
+/// Return the current word wrap setting.
+bool ic_word_wrap_is_enabled(void);
+
 /// Set the marker at the end of soft-wrapped editor rows. The string is copied and must be
 /// empty (disable the marker) or exactly one printable UTF-8 code point with positive display
 /// width. Passing NULL restores the default: a return symbol on macOS, a left arrow elsewhere.
@@ -1041,25 +1002,18 @@ bool ic_set_line_wrap_marker(const char* marker);
 const char* ic_get_line_wrap_marker(void);
 
 /// Enable or disable visualization of plain space characters inside the buffer (disabled by
-/// default). When enabled, every space is rendered using the whitespace marker returned by
-/// `ic_get_whitespace_marker()`. Returns the previous state.
+/// default). When enabled, every space is rendered using the whitespace marker (a middle dot by
+/// default). Returns the previous state.
 bool ic_enable_visible_whitespace(bool enable);
 /// Return the current setting without changing it.
 bool ic_visible_whitespace_is_enabled(void);
 
-/// Set the marker string used when visualizing spaces. The string is copied so the caller retains
-/// ownership. Passing NULL or an empty string restores the default middle-dot marker.
-void ic_set_whitespace_marker(const char* marker);
-
-/// Get the marker string currently used for visible whitespace (defaults to a middle dot).
-const char* ic_get_whitespace_marker(void);
-
-/// Disable or enable display of short help messages for history search etc. (enabled by default)
-/// (full help is always dispayed when pressing F1 regardless of this setting)
-/// @returns the previous setting.
-bool ic_enable_inline_help(bool enable);
-/// Return the current setting without changing it.
-bool ic_inline_help_is_enabled(void);
+/// Show or hide the key controls in menus. Menus show controls by default.
+/// The help binding toggles the controls while a menu is open.
+/// Return the previous setting.
+bool ic_enable_menu_controls(bool enable);
+/// Return the current menu controls setting.
+bool ic_menu_controls_are_enabled(void);
 
 /// Enable or disable cursor-tracking for the inline right prompt (RPS1).
 /// When enabled, the right-aligned prompt is re-rendered on the same terminal row as the cursor
@@ -1068,12 +1022,6 @@ bool ic_enable_inline_right_prompt_cursor_follow(bool enable);
 
 /// Returns whether the right-aligned prompt follows the cursor height.
 bool ic_inline_right_prompt_follows_cursor(void);
-
-/// Legacy compatibility helper for older callers.
-/// `true` enables per-prompt mouse capture defaults (equivalent to SIMPLE mode startup behavior);
-/// `false` disables startup capture while preserving the current mode.
-/// Returns the previous startup-default setting.
-bool ic_enable_mouse_clicking(bool enable);
 
 /// Enable or disable the status-line indicator that says mouse clicking is enabled.
 /// Disabling this hides the indicator text but does not disable mouse clicking support itself.
@@ -1112,40 +1060,34 @@ long ic_get_hint_delay(void);
 /// Zero disables idle timeouts. Returns the previous timeout.
 long ic_set_idle_timeout(long timeout_ms);
 
+/// Set the delay before readline refreshes a status message after input.
+/// Zero disables the delayed refresh.
+void ic_set_status_message_debounce(long delay_ms);
+/// Schedule one delayed status callback for the active editor.
+/// Return false when the editor cannot schedule the callback.
+bool ic_schedule_status_message_refresh(void);
+/// Return true while the editor runs the delayed status callback.
+bool ic_status_message_refresh_is_due(void);
+/// Cancel the pending delayed status callback.
+void ic_cancel_status_message_refresh(void);
+
+typedef void(ic_prompt_refresh_fun_t)(void* arg);
+/// Call `callback` every `interval_ms` while the editor waits for a key.
+/// The callback runs on the readline thread. It can call `ic_current_loop_reset` to replace the
+/// prompt. Ticks do not count as input, and they wait while a menu is open or input is queued.
+/// Set `interval_ms` to zero or `callback` to NULL to disable refreshes.
+void ic_set_prompt_refresh(long interval_ms, ic_prompt_refresh_fun_t* callback, void* arg);
+
 /// Disable or enable syntax highlighting (enabled by default).
 /// This applies regardless whether a syntax highlighter callback was set
 /// (`ic_set_highlighter`) Returns the previous setting.
 bool ic_enable_highlight(bool enable);
-
-/// Set millisecond delay for reading escape sequences in order to distinguish
-/// a lone ESC from the start of a escape sequence. The defaults are 100ms and
-/// 10ms, but it may be increased if working with very slow terminals.
-void ic_set_tty_esc_delay(long initial_delay_ms, long followup_delay_ms);
-
-/// Enable highlighting of matching braces (and error highlight unmatched
-/// braces).`
-bool ic_enable_brace_matching(bool enable);
-
-/// Set matching brace pairs.
-/// Pass \a NULL for the default `"()[]{}"`.
-void ic_set_matching_braces(const char* brace_pairs);
-
-/// Enable automatic brace insertion (enabled by default).
-bool ic_enable_brace_insertion(bool enable);
-
-/// Set matching brace pairs for automatic insertion.
-/// Pass \a NULL for the default `()[]{}\"\"''`
-void ic_set_insertion_braces(const char* brace_pairs);
 
 /// Register or update a fish-style abbreviation.
 /// Abbreviations expand when the trigger is followed by a space, newline, or when
 /// submitting the line. The trigger must not contain whitespace.
 /// Returns `true` on success.
 bool ic_add_abbreviation(const char* trigger, const char* expansion);
-
-/// Remove a previously registered abbreviation.
-/// Returns `true` if the abbreviation existed and was removed.
-bool ic_remove_abbreviation(const char* trigger);
 
 /// Remove all registered abbreviations.
 void ic_clear_abbreviations(void);
@@ -1208,12 +1150,6 @@ bool ic_execute_key_action(ic_key_action_t action);
 /// @returns `true` if parsing was successful, `false` otherwise.
 bool ic_parse_key_spec(const char* spec, ic_keycode_t* out_key);
 
-/// Bind a key to an action using string names.
-/// @param key_spec The key specification string (e.g., "ctrl-c").
-/// @param action_name The name of the action to bind.
-/// @returns `true` if the binding was successful, `false` otherwise.
-bool ic_bind_key_named(const char* key_spec, const char* action_name);
-
 /// Format a keycode into a human-readable specification string.
 /// @param key The keycode to format.
 /// @param buffer Buffer to receive the formatted string.
@@ -1271,11 +1207,6 @@ bool ic_set_command_palette_entries(const ic_command_palette_entry_t* entries, s
 /// Clear all registered custom command palette entries.
 void ic_clear_command_palette_entries(void);
 
-/// List currently registered custom command palette entries.
-/// If `buffer` is NULL or `capacity` is 0, returns the number of entries.
-/// Otherwise writes up to `capacity` entries and returns the number written.
-size_t ic_list_command_palette_entries(ic_command_palette_entry_t* buffer, size_t capacity);
-
 /// Set the callback that executes custom command palette entries.
 /// Pass NULL to disable custom entry execution.
 void ic_set_command_palette_entry_handler(ic_command_palette_entry_handler_t* handler, void* arg);
@@ -1295,12 +1226,20 @@ void ic_set_command_palette_entry_handler(ic_command_palette_entry_handler_t* ha
 /// unescape it).
 const char* ic_completion_input(ic_completion_env_t* cenv, long* cursor);
 
-/// Get the completion argument passed to `ic_set_completer`.
-void* ic_completion_arg(const ic_completion_env_t* cenv);
-
 /// Is this an automatic suggestion (inline hint or passive completion menu)?
 /// Completers should avoid expensive work such as launching processes when this returns true.
 bool ic_completion_is_hint(const ic_completion_env_t* cenv);
+
+/// Check whether an explicit completion can defer work to the active editor.
+bool ic_completion_can_defer(const ic_completion_env_t* cenv);
+
+/// Return true when the editor can refresh the candidates. Release the argument when finished.
+/// Release the argument immediately when cancel is true.
+typedef bool(ic_completion_poll_fun_t)(void* arg, bool cancel);
+
+/// Ask the editor to poll pending work for this completion request.
+bool ic_set_completion_poll(ic_completion_env_t* cenv, ic_completion_poll_fun_t* poll, void* arg,
+                            bool adds_candidates);
 
 /// Do we have already some completions?
 bool ic_has_completions(const ic_completion_env_t* cenv);
@@ -1310,7 +1249,7 @@ bool ic_has_completions(const ic_completion_env_t* cenv);
 bool ic_stop_completing(const ic_completion_env_t* cenv);
 
 /// Primitive completion, cannot be used with most transformers (like
-/// `ic_complete_word` and `ic_complete_qword`). When completed, `delete_before`
+/// `ic_complete_word` and `ic_complete_qword_ex`). When completed, `delete_before`
 /// _bytes_ are deleted before the cursor position, `delete_after` _bytes_ are
 /// deleted after the cursor, and finally `completion` is inserted. The
 /// `display` is used to display the completion in the completion menu, and
@@ -1346,11 +1285,6 @@ bool ic_add_completion_prim_with_source(ic_completion_env_t* cenv, const char* c
 /// Convenience functions for character classes, highlighting and completion.
 /// \{
 
-/// Convenience: return the position of a previous code point in a UTF-8 string
-/// `s` from postion `pos`. Returns `-1` if `pos <= 0` or `pos > strlen(s)` (or
-/// other errors).
-long ic_prev_char(const char* s, long pos);
-
 /// Convenience: return the position of the next code point in a UTF-8 string
 /// `s` from postion `pos`. Returns `-1` if `pos < 0` or `pos >= strlen(s)` (or
 /// other errors).
@@ -1366,9 +1300,6 @@ bool ic_istarts_with(const char* s, const char* prefix);
 /// Convenience: character class for whitespace `[ \t\r\n]`.
 bool ic_char_is_white(const char* s, long len);
 
-/// Convenience: character class for non-whitespace `[^ \t\r\n]`.
-bool ic_char_is_nonwhite(const char* s, long len);
-
 /// Convenience: character class for separators.
 /// (``[ \t\r\n,.;:/\\(){}\[\]]``.)
 /// This is used for word boundaries in isocline.
@@ -1377,16 +1308,6 @@ bool ic_char_is_separator(const char* s, long len);
 /// Convenience: character class for non-separators.
 bool ic_char_is_nonseparator(const char* s, long len);
 
-/// Convenience: character class for letters (`[A-Za-z]` and any unicode >
-/// 0x80).
-bool ic_char_is_letter(const char* s, long len);
-
-/// Convenience: character class for digits (`[0-9]`).
-bool ic_char_is_digit(const char* s, long len);
-
-/// Convenience: character class for hexadecimal digits (`[A-Fa-f0-9]`).
-bool ic_char_is_hexdigit(const char* s, long len);
-
 /// Convenience: character class for identifier letters (`[A-Za-z0-9_-]` and any
 /// unicode > 0x80).
 bool ic_char_is_idletter(const char* s, long len);
@@ -1394,27 +1315,6 @@ bool ic_char_is_idletter(const char* s, long len);
 /// Convenience: character class for filename letters (_not in_ "
 /// \t\r\n`@$><=;|&\{\}\(\)\[\]]").
 bool ic_char_is_filename_letter(const char* s, long len);
-
-/// Convenience: If this is a token start, return the length. Otherwise return
-/// 0.
-long ic_is_token(const char* s, long pos, ic_is_char_class_fun_t* is_token_char);
-
-/// Convenience: Does this match the specified token?
-/// Ensures not to match prefixes or suffixes, and returns the length of the
-/// match (in bytes). E.g.
-/// `ic_match_token("function",0,&ic_char_is_letter,"fun")` returns 0. while
-/// `ic_match_token("fun x",0,&ic_char_is_letter,"fun"})` returns 3.
-long ic_match_token(const char* s, long pos, ic_is_char_class_fun_t* is_token_char,
-                    const char* token);
-
-/// Convenience: Do any of the specified tokens match?
-/// Ensures not to match prefixes or suffixes, and returns the length of the
-/// match (in bytes). E.g.
-/// `ic_match_any_token("function",0,&ic_char_is_letter,{"fun","func",NULL})`
-/// returns 0. while `ic_match_any_token("func
-/// x",0,&ic_char_is_letter,{"fun","func",NULL})` returns 4.
-long ic_match_any_token(const char* s, long pos, ic_is_char_class_fun_t* is_token_char,
-                        const char** tokens);
 
 /// \}
 
@@ -1426,15 +1326,6 @@ long ic_match_any_token(const char* s, long pos, ic_is_char_class_fun_t* is_toke
 /// in a portable way (e.g. on Windows)
 /// \{
 
-/// Initialize for terminal output.
-/// Call this before using the terminal write functions (`ic_term_write`)
-/// Does nothing on most platforms but on Windows it sets the console to UTF8
-/// output and possible enables virtual terminal processing.
-void ic_term_init(void);
-
-/// Call this when done with the terminal functions.
-void ic_term_done(void);
-
 /// Flush the terminal output.
 /// (happens automatically on newline characters ('\n') as well).
 void ic_term_flush(void);
@@ -1445,9 +1336,6 @@ void ic_term_flush(void);
 /// call ic_mark_command_start() before execution and ic_mark_command_finished() afterward.
 /// Returns the previous setting.
 bool ic_enable_terminal_region_marking(bool enable);
-
-/// Returns whether OSC 133 semantic terminal-region marking is enabled.
-bool ic_terminal_region_marking_is_enabled(void);
 
 /// Mark the end of editable command input and the beginning of command output.
 /// This is a no-op when terminal-region marking is disabled or output is non-interactive.
@@ -1461,58 +1349,11 @@ void ic_mark_command_finished(int exit_status);
 /// Write a string to the console (and process CSI escape sequences).
 void ic_term_write(const char* s);
 
-/// Write a string to the console and end with a newline
-/// (and process CSI escape sequences).
-void ic_term_writeln(const char* s);
-
 /// Print prompt to the console with the proper styling.
 /// @param prompt_text   The prompt text, can be NULL for the default ("").
 /// @param continuation_line   If true, uses the continuation prompt marker
 /// instead of the primary one.
 void ic_print_prompt(const char* prompt_text, bool continuation_line);
-
-/// Write a formatted string to the console.
-/// (and process CSI escape sequences)
-void ic_term_writef(const char* fmt, ...);
-
-/// Write a formatted string to the console.
-void ic_term_vwritef(const char* fmt, va_list args);
-
-/// Set text attributes from a style.
-void ic_term_style(const char* style);
-
-/// Set text attribute to bold.
-void ic_term_bold(bool enable);
-
-/// Set text attribute to underline.
-void ic_term_underline(bool enable);
-
-/// Set text attribute to italic.
-void ic_term_italic(bool enable);
-
-/// Set text attribute to reverse video.
-void ic_term_reverse(bool enable);
-
-/// Set text attribute to ansi color palette index between 0 and 255 (or 256 for
-/// the ANSI "default" color). (auto matched to smaller palette if not
-/// supported)
-void ic_term_color_ansi(bool foreground, int color);
-
-/// Set text attribute to 24-bit RGB color (between `0x000000` and `0xFFFFFF`).
-/// (auto matched to smaller palette if not supported)
-void ic_term_color_rgb(bool foreground, uint32_t color);
-
-/// Set underline color using an ANSI palette index between 0 and 255
-/// (or 256 for the ANSI "default" color). (auto matched to smaller palette if
-/// not supported)
-void ic_term_underline_color_ansi(int color);
-
-/// Set underline color using a 24-bit RGB color (between `0x000000` and
-/// `0xFFFFFF`). (auto matched to smaller palette if not supported)
-void ic_term_underline_color_rgb(uint32_t color);
-
-/// Reset the text attributes.
-void ic_term_reset(void);
 
 /// Get the palette used by the terminal:
 /// This is usually initialized from the COLORTERM environment variable. The
@@ -1533,26 +1374,6 @@ void ic_term_mark_line_visible(bool visible);
 /// \}
 
 //--------------------------------------------------------------
-/// \defgroup async ASync
-/// Async support
-/// \{
-
-/// Thread-safe way to asynchronously unblock a readline.
-/// Behaves as if the user pressed the `ctrl-C` character
-/// (resulting in returning NULL from `ic_readline`).
-/// Returns `true` if the event was successfully delivered.
-/// (This may not be supported on all platforms, but it is
-/// functional on Linux, macOS and Windows).
-bool ic_async_stop(void);
-
-/// Thread-safe way to asynchronously unblock a getline operation.
-/// Can be used to interrupt getline from another thread when reading from
-/// stdin. Returns `true` if the event was successfully delivered.
-bool ic_async_interrupt_getline(void);
-
-/// \}
-
-//--------------------------------------------------------------
 /// \defgroup alloc Custom Allocation
 /// Register allocation functions for custom allocators
 /// \{
@@ -1561,20 +1382,15 @@ typedef void*(ic_malloc_fun_t)(size_t size);
 typedef void*(ic_realloc_fun_t)(void* p, size_t newsize);
 typedef void(ic_free_fun_t)(void* p);
 
-/// Initialize with custom allocation functions.
-/// This must be called as the first function in a program!
-void ic_init_custom_alloc(ic_malloc_fun_t* custom_malloc, ic_realloc_fun_t* custom_realloc,
-                          ic_free_fun_t* custom_free);
-
-/// Free a potentially custom alloc'd pointer (in particular, the result
-/// returned from `ic_readline`)
+/// Free a potentially custom alloc'd pointer (in particular, the input
+/// returned from `ic_readline_with_status`)
 void ic_free(void* p);
 
-/// Allocate using the current memory allocator.
-void* ic_malloc(size_t sz);
-
-/// Duplicate a string using the current memory allocator.
-const char* ic_strdup(const char* s);
+/// Escape text for literal display in bbcode markup.
+/// Put a backslash before each `[` and `\`. Replace C0 and DEL bytes with spaces.
+/// Return a new string to release with ic_free().
+/// Return NULL if text is NULL or memory allocation fails.
+char* ic_escape_bbcode(const char* text);
 
 /// \}
 

@@ -28,55 +28,11 @@
   SOFTWARE.
 */
 
-//-------------------------------------------------------------
-// Single-translation-unit aggregation helper
-//-------------------------------------------------------------
-#if !defined(IC_SEPARATE_OBJS)
-#ifndef _CRT_NONSTDC_NO_WARNINGS
-#define _CRT_NONSTDC_NO_WARNINGS  // for msvc
-#endif
-#ifndef _CRT_SECURE_NO_WARNINGS
-#define _CRT_SECURE_NO_WARNINGS  // for msvc
-#endif
-#ifndef _XOPEN_SOURCE
-#define _XOPEN_SOURCE 700
-#endif
-#ifndef _DEFAULT_SOURCE
-#define _DEFAULT_SOURCE
-#endif
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE
-#endif
-#include "../completion/completers.c"
-#include "../completion/completions.c"
-#include "../completion/highlight.c"
-#include "../edit/editline.c"
-#include "../edit/history.c"
-#include "../edit/isocline_readline.c"
-#include "../edit/isocline_typeahead.c"
-#include "../edit/prompt_line_replacement.c"
-#include "../edit/undo.c"
-#include "../keybinding/isocline_keybindings.c"
-#include "../terminal/attr.c"
-#include "../terminal/bbcode.c"
-#include "../terminal/isocline_print.c"
-#include "../terminal/isocline_terminal.c"
-#include "../terminal/term.c"
-#include "../terminal/tty.c"
-#include "../terminal/tty_esc.c"
-#include "../terminal/unicode.c"
-#include "../utils/stringbuf.c"
-#include "../utils/fuzzy_match.c"
-#include "common.c"
-#include "isocline_env.c"
-#include "isocline_options.c"
-#else
-#if defined(__GNUC__) || defined(__clang__)
-#define IC_ANCHOR_UNUSED __attribute__((unused))
-#else
-#define IC_ANCHOR_UNUSED
-#endif
-static void IC_ANCHOR_UNUSED ic_isocline_translation_unit_anchor(void) {
+#include <stdlib.h>
+
+#include "common.h"
+#include "env_internal.h"
+
+ic_private alloc_t ic_default_allocator(void) {
+    return (alloc_t){malloc, realloc, free};
 }
-#undef IC_ANCHOR_UNUSED
-#endif

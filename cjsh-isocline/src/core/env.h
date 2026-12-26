@@ -40,16 +40,13 @@
 #include "history.h"
 #include "isocline.h"
 #include "keybindings.h"
+#include "keycodes.h"
 #include "stringbuf.h"
 #include "term.h"
 #include "tty.h"
 
 struct ic_keybinding_profile_s;
 struct editor_s;
-
-//-------------------------------------------------------------
-// Environment
-//-------------------------------------------------------------
 
 typedef struct ic_abbreviation_entry_s {
     char* trigger;
@@ -66,7 +63,6 @@ typedef struct ic_command_palette_entry_internal_s {
 
 struct ic_env_s {
     alloc_t* mem;                     // potential custom allocator
-    ic_env_t* next;                   // next environment (used for proper deallocation)
     term_t* term;                     // terminal
     tty_t* tty;                       // keyboard (NULL if stdin is a pipe, file, etc)
     struct editor_s* current_editor;  // pointer to active editor (NULL when not reading)
@@ -87,14 +83,17 @@ struct ic_env_s {
     ic_readline_event_fun_t* readline_event_callback;
     void* readline_event_arg;
     bool readline_event_pending;                       // deferred while a nested menu is open
+    ic_keycode_t* plain_read_event;                    // event of the plain reader callback
+    char plain_input[4096];                            // block that the plain reader holds
+    ssize_t plain_input_next;                          // next byte to use in plain_input
+    ssize_t plain_input_length;                        // number of bytes in plain_input
     stringbuf_t* notifications;                        // text queued on the readline thread
     ic_status_message_fun_t* status_message_callback;  // callback for status message text
     void* status_message_arg;                          // user state for status callback
     ic_check_for_continuation_or_return_fun_t*
         continuation_check_callback;  // callback that decides whether to submit or continue
     void* continuation_check_arg;     // user state for the continuation callback
-    ic_typeahead_capture_allowed_fun_t*
-        typeahead_capture_allowed_callback;  // callback that gates typeahead capture
+    bool (*typeahead_capture_allowed_callback)(void* arg);  // callback that gates typeahead capture
     void* typeahead_capture_allowed_arg;     // user state for the typeahead gate callback
     ic_status_hint_mode_t status_hint_mode;  // rendering behavior for default hints
     ic_mouse_clicking_mode_t
@@ -104,6 +103,7 @@ struct ic_env_s {
                                                    // capture active?
     bool mouse_reporting_status_line_enabled;      // show mouse-reporting indicator in the status
                                                    // line?
+    bool status_line_under_menu;                   // show the status line below menus?
     const char* match_braces;                      // matching braces, e.g "()[]{}"
     const char* auto_braces;                       // auto insertion braces, e.g "()[]{}\"\"''"
     const char* initial_input;                     // initial input text to insert into editor
@@ -116,33 +116,29 @@ struct ic_env_s {
     char multiline_eol;                    // character used for multiline input ("\") (set to 0
                                            // to disable)
     bool retain_multiline_continuation;    // keep multiline_eol when Enter inserts a newline?
-    bool initialized;                      // are we initialized?
     bool noedit;                           // is rich editing possible (tty != NULL)
     bool singleline_only;                  // allow only single line editing?
-    bool complete_nopreview;               // do not show completion preview for each
-                                           // selection in the completion menu?
     bool completion_auto_menu;             // show passive completions while editing (Tab activates)
     bool completion_click_accept_enabled;  // should completion clicks accept immediately?
     ic_menu_highlight_mode_t menu_highlight_mode;  // syntax highlight completion/history menus
     bool complete_autotab;                         // try to keep completing after a completion?
-    bool no_multiline_indent;                      // indent continuation lines to line up under the
-                                                   // initial prompt
-    bool no_help;                                  // show short help line for history search etc.
-    bool no_hint;                                  // allow hinting?
-    bool no_highlight;                             // enable highlighting?
-    bool no_bracematch;                            // enable brace matching?
-    bool no_autobrace;                             // enable automatic brace insertion?
-    bool no_lscolors;                              // use LSCOLORS/LS_COLORS to colorize file name
-                                                   // completions?
+    bool no_multiline_indent;                      // do not indent continuation lines?
+    bool no_help;                                  // hide the menu control help line?
+    bool no_hint;                                  // disable hints?
+    bool no_highlight;                             // disable highlighting?
+    bool no_bracematch;                            // disable brace matching?
+    bool no_autobrace;                             // disable automatic brace insertion?
     bool spell_correct;                            // enable spell correction on completions?
     bool spell_correct_on_enter;                   // apply single spell correction when submitting?
     bool show_line_numbers;                        // show line numbers in multiline mode?
+    bool show_scrollbars;                          // show input and menu scrollbars?
     bool relative_line_numbers;                    // use relative line numbers when enabled?
     bool highlight_current_line_number;            // highlight the current line number differently?
     bool allow_line_numbers_with_continuation_prompt;  // keep line numbers when continuation
                                                        // prompts are active?
     bool replace_prompt_line_with_line_number;         // swap final prompt line with line numbers?
     bool show_whitespace_characters;                   // visualize spaces while editing?
+    bool word_wrap;                                    // keep input words on one row when possible
     bool inline_right_prompt_follows_cursor;           // right prompt tracks cursor row
     bool bracketed_paste_enabled;                      // bracketed paste mode active
     bool readline_terminal_suspended;                  // external program owns the terminal
@@ -151,6 +147,11 @@ struct ic_env_s {
     bool typeahead_enabled;                            // capture pending stdin for next readline
     bool terminal_region_marking_enabled;              // emit OSC 133 semantic regions
     uint8_t terminal_region_state;                     // current OSC 133 lifecycle state
+    bool multiline_expand_on_submit;
+    bool history_tag_expansion;
+    bool status_message_debounce_active;
+    bool vi_mode_enabled;                // opt-in modal Vi editing (insert and normal modes)
+    bool vi_yank_linewise;               // whether vi_yank_buffer holds full lines
     size_t multiline_start_line_count;   // prefill multiline prompts with this many lines
     size_t multiline_max_line_count;     // maximum visible input rows in multiline mode
     size_t multiline_bottom_line_count;  // content-row margin around the cursor or menu selection
@@ -158,13 +159,20 @@ struct ic_env_s {
     size_t history_menu_max_line_count;
     size_t command_palette_max_line_count;
     size_t custom_menu_max_line_count;
-    long hint_delay;    // delay before displaying a hint in milliseconds
-    long idle_timeout;  // inactivity timeout in milliseconds (0 disables)
+    size_t completion_preview_lines;
+    size_t history_preview_lines;
+    long hint_delay;               // delay before displaying a hint in milliseconds
+    long idle_timeout;             // inactivity timeout in milliseconds (0 disables)
+    long prompt_refresh_interval;  // milliseconds between refreshes (0 disables)
+    long status_message_debounce;  // status refresh delay after input (0 disables)
+    ic_prompt_refresh_fun_t* prompt_refresh_callback;  // repaints the prompt between keys
+    void* prompt_refresh_arg;
 
     ic_key_binding_entry_t* key_bindings;  // dynamic array of custom key bindings
     ssize_t key_binding_count;
     ssize_t key_binding_capacity;
     const struct ic_keybinding_profile_s* key_binding_profile;
+    char* vi_yank_buffer;  // last yanked or deleted text in modal Vi mode
 
     ic_abbreviation_entry_t* abbreviations;
     ssize_t abbreviation_count;

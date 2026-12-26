@@ -57,6 +57,7 @@ IMPLEMENTATION_START = """
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #endif
 """
 
@@ -70,6 +71,12 @@ IMPLEMENTATION_END = """
 
 def generate():
     files = sorted(path for path in SOURCE.rglob("*") if path.suffix in (".c", ".h"))
+    source_files = re.findall(
+        r'"\$\{CMAKE_CURRENT_SOURCE_DIR\}/(src/[^"\n]+\.c)"',
+        (ROOT / "cjsh-isocline" / "CMakeLists.txt").read_text(encoding="utf-8"),
+    )
+    if not source_files:
+        raise ValueError("Cannot find library source files in cjsh-isocline/CMakeLists.txt")
     by_name = {}
     for path in files:
         by_name.setdefault(path.name, []).append(path)
@@ -95,7 +102,7 @@ def generate():
         return f"\n/* Begin {label} */\n{contents.rstrip()}\n/* End {label} */\n"
 
     public_api = expand(SOURCE / "isocline.h")
-    implementation = expand(SOURCE / "core" / "isocline.c")
+    implementation = "".join(expand(SOURCE / path.removeprefix("src/")) for path in source_files)
     missing = set(files) - emitted
     if missing:
         names = ", ".join(path.relative_to(SOURCE).as_posix() for path in sorted(missing))

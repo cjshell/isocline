@@ -33,14 +33,10 @@
 #include <assert.h>
 #include <stdarg.h>
 #include <stdint.h>
-#include <stdio.h>
+#include <stdio.h>  // IWYU pragma: keep
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-
-//-------------------------------------------------------------
-// String wrappers for ssize_t
-//-------------------------------------------------------------
 
 ic_private ssize_t ic_strlen(const char* s) {
     if (s == NULL) {
@@ -65,28 +61,6 @@ ic_private void ic_memcpy(void* dest, const void* src, ssize_t n) {
     memcpy(dest, src, to_size_t(n));
 }
 
-ic_private void ic_memset(void* dest, uint8_t value, ssize_t n) {
-    assert(dest != NULL);
-    if (dest == NULL || n <= 0) {
-        return;
-    }
-    memset(dest, (int8_t)value, to_size_t(n));
-}
-
-ic_private bool ic_strcpy(char* dest, ssize_t dest_size /* including 0 */, const char* src) {
-    assert(dest != NULL && src != NULL);
-    if (dest == NULL || src == NULL || dest_size <= 0) {
-        return false;
-    }
-    ssize_t slen = ic_strlen(src);
-    if (slen >= dest_size) {
-        return false;
-    }
-    memcpy(dest, src, to_size_t(slen + 1));
-    assert(dest[slen] == 0);
-    return true;
-}
-
 ic_private bool ic_strncpy(char* dest, ssize_t dest_size /* including 0 */, const char* src,
                            ssize_t n) {
     assert(dest != NULL && n < dest_size);
@@ -104,10 +78,6 @@ ic_private bool ic_strncpy(char* dest, ssize_t dest_size /* including 0 */, cons
     }
     return true;
 }
-
-//-------------------------------------------------------------
-// String matching
-//-------------------------------------------------------------
 
 ic_public bool ic_starts_with(const char* s, const char* prefix) {
     if (s == prefix) {
@@ -171,7 +141,7 @@ ic_private int ic_strnicmp(const char* s1, const char* s2, ssize_t n) {
         return 1;
     }
     ssize_t i;
-    for (i = 0; s1[i] != 0 && i < n; i++) {  // note: if s2[i] == 0 the loop will stop as c1 != c2
+    for (i = 0; i < n && s1[i] != 0; i++) {
         char c1 = ic_tolower(s1[i]);
         char c2 = ic_tolower(s2[i]);
         if (c1 < c2) {
@@ -193,23 +163,7 @@ ic_private int ic_stricmp(const char* s1, const char* s2) {
     if (len1 > len2) {
         return 1;
     }
-    return ic_strnicmp(s1, s2, (len1 >= len2 ? len1 : len2));
-}
-
-static const char* ic_stristr(const char* s, const char* pat) {
-    if (s == NULL) {
-        return NULL;
-    }
-    if (pat == NULL || pat[0] == 0) {
-        return s;
-    }
-    ssize_t patlen = ic_strlen(pat);
-    for (ssize_t i = 0; s[i] != 0; i++) {
-        if (ic_strnicmp(s + i, pat, patlen) == 0) {
-            return (s + i);
-        }
-    }
-    return NULL;
+    return ic_strnicmp(s1, s2, len1);
 }
 
 ic_private bool ic_contains(const char* big, const char* s) {
@@ -226,18 +180,21 @@ ic_private bool ic_icontains(const char* big, const char* s) {
     if (big == NULL) {
         return false;
     }
-    if (s == NULL) {
+    if (s == NULL || *s == 0) {
         return true;
     }
-    return (ic_stristr(big, s) != NULL);
+    const ssize_t len = ic_strlen(s);
+    for (; *big != 0; big++) {
+        if (ic_strnicmp(big, s, len) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
-//-------------------------------------------------------------
-// Unicode
 // QUTF-8: See
 // <https://github.com/koka-lang/koka/blob/master/kklib/include/kklib/string.h>
 // Raw bytes are code points 0xEE000 - 0xEE0FF
-//-------------------------------------------------------------
 #define IC_UNICODE_RAW ((unicode_t)(0xEE000U))
 
 ic_private unicode_t unicode_from_raw(uint8_t c) {
@@ -276,7 +233,6 @@ ic_private void unicode_to_qutf8(unicode_t u, uint8_t buf[5]) {
     }
 }
 
-// is this a utf8 continuation byte?
 ic_private bool utf8_is_cont(uint8_t c) {
     return ((c & 0xC0) == 0x80);
 }
@@ -337,13 +293,7 @@ fail:
     return unicode_from_raw(fallback);
 }
 
-//-------------------------------------------------------------
-// Debug
-//-------------------------------------------------------------
-
-#if defined(IC_NO_DEBUG_MSG)
-// nothing
-#elif !defined(IC_DEBUG_TO_FILE)
+#if !defined(IC_NO_DEBUG_MSG)
 ic_private void debug_msg(const char* fmt, ...) {
     if (getenv("ISOCLINE_DEBUG")) {
         va_list args;
@@ -352,42 +302,7 @@ ic_private void debug_msg(const char* fmt, ...) {
         va_end(args);
     }
 }
-#else
-ic_private void debug_msg(const char* fmt, ...) {
-    static int debug_init;
-    static const char* debug_fname = "isocline.debug.txt";
-    // initialize?
-    if (debug_init == 0) {
-        debug_init = -1;
-        const char* rdebug = getenv("ISOCLINE_DEBUG");
-        if (rdebug != NULL && strcmp(rdebug, "1") == 0) {
-            FILE* fdbg = fopen(debug_fname, "w");
-            if (fdbg != NULL) {
-                debug_init = 1;
-                fclose(fdbg);
-            }
-        }
-    }
-    if (debug_init <= 0) {
-        return;
-    }
-
-    // write debug messages
-    FILE* fdbg = fopen(debug_fname, "a");
-    if (fdbg == NULL) {
-        return;
-    }
-    va_list args;
-    va_start(args, fmt);
-    vfprintf(fdbg, fmt, args);
-    fclose(fdbg);
-    va_end(args);
-}
 #endif
-
-//-------------------------------------------------------------
-// Allocation
-//-------------------------------------------------------------
 
 ic_private void* mem_malloc(alloc_t* mem, ssize_t sz) {
     return mem->malloc(to_size_t(sz));

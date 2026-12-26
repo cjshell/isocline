@@ -38,10 +38,6 @@
 #include "stringbuf.h"
 #include "term.h"
 
-//-------------------------------------------------------------
-// Attributes
-//-------------------------------------------------------------
-
 ic_private attr_t attr_none(void) {
     attr_t attr;
     memset(&attr, 0, sizeof(attr));
@@ -62,11 +58,11 @@ ic_private attr_t attr_default(void) {
 
 ic_private bool attr_is_none(attr_t attr) {
     static const attr_t none = {0};
-    return (memcmp(&attr, &none, sizeof(attr_t)) == 0);
+    return (memcmp(&attr.x, &none.x, sizeof(attr.x)) == 0);
 }
 
 ic_private bool attr_is_eq(attr_t attr1, attr_t attr2) {
-    return (memcmp(&attr1, &attr2, sizeof(attr_t)) == 0);
+    return (memcmp(&attr1.x, &attr2.x, sizeof(attr1.x)) == 0);
 }
 
 ic_private attr_t attr_update_with(attr_t oldattr, attr_t newattr) {
@@ -114,7 +110,7 @@ static bool sgr_next_par(const char* s, ssize_t* pi, ssize_t* par) {
         return true;
     } else {
         *pi = i + n;
-        return ic_atoz(s + i, par);
+        return ic_atoz_span(s + i, n, par);
     }
 }
 
@@ -136,6 +132,20 @@ static bool sgr_next_par3(const char* s, ssize_t* pi, ssize_t* p1, ssize_t* p2, 
 
 ic_private attr_t attr_from_sgr(const char* s, ssize_t len) {
     attr_t attr = attr_none();
+    // the parameter parsers read until a non-digit, so give them a terminated copy
+    // of s[0..len) instead of the text after the sequence.
+    char copy[128];
+    if (s == NULL || len < 0) {
+        len = 0;
+    }
+    if (len >= (ssize_t)sizeof(copy)) {
+        len = (ssize_t)sizeof(copy) - 1;
+    }
+    if (len > 0) {
+        memcpy(copy, s, (size_t)len);
+    }
+    copy[len] = 0;
+    s = copy;
     for (ssize_t i = 0; i < len && s[i] != 0; i++) {
         ssize_t cmd = 0;
         if (!sgr_next_par(s, &i, &cmd)) {
@@ -234,12 +244,9 @@ ic_private attr_t attr_from_esc_sgr(const char* s, ssize_t len) {
     if (len <= 2 || s[0] != '\x1B' || s[1] != '[' || s[len - 1] != 'm') {
         return attr_none();
     }
-    return attr_from_sgr(s + 2, len - 2);
+    return len == 3 ? attr_default() : attr_from_sgr(s + 2, len - 3);
 }
 
-//-------------------------------------------------------------
-// Attribute buffer
-//-------------------------------------------------------------
 struct attrbuf_s {
     attr_t* attrs;
     ssize_t capacity;
@@ -301,8 +308,6 @@ ic_private ssize_t attrbuf_len(attrbuf_t* ab) {
 }
 
 ic_private const attr_t* attrbuf_attrs(attrbuf_t* ab, ssize_t expected_len) {
-    assert(expected_len <= ab->count);
-    // expand if needed
     if (ab->count < expected_len) {
         if (!attrbuf_ensure_capacity(ab, expected_len)) {
             return NULL;
@@ -322,15 +327,13 @@ static void attrbuf_update_set_at(attrbuf_t* ab, ssize_t pos, ssize_t count, att
         return;
     }
     ssize_t i;
-    // initialize if end is beyond the count (todo: avoid duplicate init and set
-    // if update==false?)
+    // initialize if end is beyond the count
     if (ab->count < end) {
         for (i = ab->count; i < end; i++) {
             ab->attrs[i] = attr_none();
         }
         ab->count = end;
     }
-    // fill pos to end with attr
     for (i = pos; i < end; i++) {
         ab->attrs[i] = (update ? attr_update_with(ab->attrs[i], attr) : attr);
     }
@@ -345,7 +348,7 @@ ic_private void attrbuf_update_at(attrbuf_t* ab, ssize_t pos, ssize_t count, att
 }
 
 ic_private void attrbuf_insert_at(attrbuf_t* ab, ssize_t pos, ssize_t count, attr_t attr) {
-    if (pos < 0 || pos > ab->count || count <= 0) {
+    if (ab == NULL || pos < 0 || pos > ab->count || count <= 0) {
         return;
     }
     if (!attrbuf_ensure_extra(ab, count)) {
@@ -362,20 +365,34 @@ ic_private ssize_t attrbuf_append_n(stringbuf_t* sb, attrbuf_t* ab, const char* 
     if (s == NULL || len == 0) {
         return sbuf_len(sb);
     }
-    if (ab != NULL) {
-        if (!attrbuf_ensure_extra(ab, len)) {
-            return sbuf_len(sb);
-        }
-        attrbuf_set_at(ab, ab->count, len, attr);
+    if (ab != NULL && !attrbuf_ensure_extra(ab, len)) {
+        return sbuf_len(sb);
     }
-    return sbuf_append_n(sb, s, len);
+    // Both buffers keep the same length when the text does not fit.
+    const ssize_t start = sbuf_len(sb);
+    const ssize_t end = sbuf_append_n(sb, s, len);
+    if (ab != NULL) {
+        attrbuf_set_at(ab, ab->count, sbuf_len(sb) - start, attr);
+    }
+    return end;
 }
 
 ic_private attr_t attrbuf_attr_at(attrbuf_t* ab, ssize_t pos) {
-    if (ab == NULL || pos < 0 || pos > ab->count) {
+    if (ab == NULL || pos < 0 || pos >= ab->count) {
         return attr_none();
     }
     return ab->attrs[pos];
+}
+
+ic_private bool attrbuf_brace_skip_at(attrbuf_t* ab, ssize_t pos) {
+    return (ab != NULL && pos >= 0 && pos < ab->count && ab->attrs[pos].brace_skip);
+}
+
+ic_private void attrbuf_brace_skip_at_set(attrbuf_t* ab, ssize_t pos) {
+    if (ab == NULL || pos < 0 || pos >= ab->count) {
+        return;
+    }
+    ab->attrs[pos].brace_skip = true;
 }
 
 ic_private void attrbuf_delete_at(attrbuf_t* ab, ssize_t pos, ssize_t count) {
@@ -385,10 +402,12 @@ ic_private void attrbuf_delete_at(attrbuf_t* ab, ssize_t pos, ssize_t count) {
     if (pos + count > ab->count) {
         count = ab->count - pos;
     }
-    if (count == 0) {
+    if (count <= 0) {
         return;
     }
     assert(pos + count <= ab->count);
-    ic_memmove(ab->attrs + pos, ab->attrs + pos + count, ab->count - (pos + count));
+    // ic_memmove counts bytes, not elements.
+    ic_memmove(ab->attrs + pos, ab->attrs + pos + count,
+               (ab->count - (pos + count)) * ssizeof(attr_t));
     ab->count -= count;
 }

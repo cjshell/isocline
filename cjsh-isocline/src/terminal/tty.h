@@ -36,11 +36,6 @@
 #include "common.h"
 #include "keycodes.h"
 
-//-------------------------------------------------------------
-// TTY/Keyboard input
-//-------------------------------------------------------------
-
-// Key code
 typedef ic_keycode_t code_t;
 
 typedef enum tty_mouse_action_e {
@@ -60,7 +55,6 @@ typedef struct tty_mouse_event_s {
     code_t modifiers;
 } tty_mouse_event_t;
 
-// TTY interface
 struct tty_s;
 typedef struct tty_s tty_t;
 struct stringbuf_s;
@@ -77,6 +71,9 @@ ic_private bool tty_start_raw(tty_t* tty);
 ic_private void tty_end_raw(tty_t* tty);
 ic_private code_t tty_read(tty_t* tty);
 ic_private bool tty_read_timeout(tty_t* tty, long timeout_ms, code_t* c);
+ic_private unsigned long tty_key_serial(const tty_t* tty);
+// Return true once after SIGCONT asked for a redraw at the same terminal size.
+ic_private bool tty_take_redraw_request(tty_t* tty);
 ic_private bool tty_capture_pending_raw(tty_t* tty, stringbuf_t* out);
 // Preserve the distinction between Return and Ctrl+J while readline is idle.
 ic_private void tty_enable_typeahead_capture_mode(tty_t* tty, bool enable);
@@ -85,6 +82,7 @@ ic_private void tty_adopt_external_modes(tty_t* tty);
 // The queue survives a readline boundary so bytes following Return are available
 // to the next readline cycle.
 ic_private bool tty_replay_typeahead(tty_t* tty, const uint8_t* data, size_t length);
+ic_private bool tty_discard_pushback(tty_t* tty);
 ic_private void tty_clear_typeahead_replay(tty_t* tty);
 ic_private ssize_t tty_typeahead_replay_count(const tty_t* tty);
 
@@ -94,11 +92,14 @@ ic_private bool code_is_unicode(code_t c, unicode_t* uchr);
 ic_private bool code_is_virt_key(code_t c);
 
 ic_private bool tty_term_resize_event(tty_t* tty);  // did the terminal resize?
-ic_private bool tty_async_stop(const tty_t* tty);   // unblock the read asynchronously
 ic_private void tty_set_esc_delay(tty_t* tty, long initial_delay_ms, long followup_delay_ms);
 ic_private void tty_set_last_mouse_event(tty_t* tty, const tty_mouse_event_t* event);
 ic_private void tty_clear_last_mouse_event(tty_t* tty);
 ic_private bool tty_get_last_mouse_event(const tty_t* tty, tty_mouse_event_t* event);
+// Focus state from CSI I and CSI O reports. A terminal without reports stays focused.
+// A key read also sets the state to focused.
+ic_private void tty_set_focus_lost(tty_t* tty, bool lost);
+ic_private bool tty_focus_lost(const tty_t* tty);
 
 // shared between tty.c and tty_esc.c: low level character push
 ic_private void tty_cpush_char(tty_t* tty, uint8_t c);
@@ -109,29 +110,16 @@ ic_private code_t tty_read_esc(tty_t* tty, long esc_initial_timeout,
 
 // used by term.c to read back ANSI escape responses
 typedef bool(tty_response_fun_t)(const char* response, void* arg);
-ic_private bool tty_read_esc_response(tty_t* tty, char esc_start, bool final_st, char* buf,
-                                      ssize_t buflen, tty_response_fun_t* matches, void* arg);
 ic_private bool tty_read_esc_response_with_timeout(tty_t* tty, char esc_start, bool final_st,
                                                    char* buf, ssize_t buflen,
                                                    tty_response_fun_t* matches, void* arg,
                                                    long initial_timeout_ms);
 
-//-------------------------------------------------------------
 // Key codes: a code_t is 32 bits.
 // we use the bottom 24 (nah, 21) bits for unicode (up to x0010FFFF)
 // The codes after x01000000 are for virtual keys
 // and events use  x02000000.
 // The top 4 bits are used for modifiers.
-//-------------------------------------------------------------
-
-static inline code_t key_char(char c) {
-    // careful about signed character conversion (negative char ~> 0x80 - 0xFF)
-    return ((uint8_t)c);
-}
-
-static inline code_t key_unicode(unicode_t u) {
-    return u;
-}
 
 #define KEY_MOD_SHIFT IC_KEY_MOD_SHIFT
 #define KEY_MOD_ALT IC_KEY_MOD_ALT
@@ -161,14 +149,11 @@ static inline code_t key_unicode(unicode_t u) {
 #define KEY_CTRL_N IC_KEY_CTRL_N
 #define KEY_CTRL_O IC_KEY_CTRL_O
 #define KEY_CTRL_P IC_KEY_CTRL_P
-#define KEY_CTRL_Q IC_KEY_CTRL_Q
 #define KEY_CTRL_R IC_KEY_CTRL_R
 #define KEY_CTRL_S IC_KEY_CTRL_S
 #define KEY_CTRL_T IC_KEY_CTRL_T
 #define KEY_CTRL_U IC_KEY_CTRL_U
-#define KEY_CTRL_V IC_KEY_CTRL_V
 #define KEY_CTRL_W IC_KEY_CTRL_W
-#define KEY_CTRL_X IC_KEY_CTRL_X
 #define KEY_CTRL_Y IC_KEY_CTRL_Y
 #define KEY_CTRL_Z IC_KEY_CTRL_Z
 #define KEY_ESC IC_KEY_ESC
@@ -207,7 +192,6 @@ static inline code_t key_unicode(unicode_t u) {
 #define KEY_EVENT_AUTOTAB IC_KEY_EVENT_AUTOTAB
 #define KEY_EVENT_STOP IC_KEY_EVENT_STOP
 #define KEY_EVENT_INTERRUPT IC_KEY_EVENT_INTERRUPT
-#define KEY_EVENT_PROMPT_REFRESH IC_KEY_EVENT_PROMPT_REFRESH
 #define KEY_EVENT_READLINE IC_KEY_EVENT_READLINE
 #define KEY_EVENT_MOUSE_WHEEL_UP IC_KEY_EVENT_MOUSE_WHEEL_UP
 #define KEY_EVENT_MOUSE_WHEEL_DOWN IC_KEY_EVENT_MOUSE_WHEEL_DOWN
@@ -215,17 +199,10 @@ static inline code_t key_unicode(unicode_t u) {
 #define KEY_EVENT_FOCUS_IN IC_KEY_EVENT_FOCUS_IN
 #define KEY_EVENT_FOCUS_OUT IC_KEY_EVENT_FOCUS_OUT
 
-#define KEY_CTRL_UP IC_KEY_CTRL_UP
-#define KEY_CTRL_DOWN IC_KEY_CTRL_DOWN
 #define KEY_CTRL_LEFT IC_KEY_CTRL_LEFT
 #define KEY_CTRL_RIGHT IC_KEY_CTRL_RIGHT
 #define KEY_CTRL_HOME IC_KEY_CTRL_HOME
 #define KEY_CTRL_END IC_KEY_CTRL_END
-#define KEY_CTRL_DEL IC_KEY_CTRL_DEL
-#define KEY_CTRL_PAGEUP IC_KEY_CTRL_PAGEUP
-#define KEY_CTRL_PAGEDOWN IC_KEY_CTRL_PAGEDOWN
-#define KEY_CTRL_INS IC_KEY_CTRL_INS
-#define KEY_CTRL_SPACE IC_KEY_CTRL_SPACE
 
 #define KEY_SHIFT_TAB IC_KEY_SHIFT_TAB
 

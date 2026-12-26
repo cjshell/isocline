@@ -32,7 +32,6 @@
 
 #include <assert.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
@@ -41,10 +40,6 @@
 #include "env.h"
 #include "isocline.h"
 #include "stringbuf.h"
-
-//-------------------------------------------------------------
-// Completions
-//-------------------------------------------------------------
 
 typedef struct completion_s {
     const char* replacement;
@@ -68,6 +63,10 @@ struct completions_s {
     alloc_t* mem;
     char* input;
     ssize_t input_pos;
+    ic_completion_poll_fun_t* poll;
+    void* poll_arg;
+    bool adds_candidates;
+    bool regenerating;
 };
 
 static void default_filename_completer(ic_completion_env_t* cenv, const char* prefix);
@@ -94,44 +93,32 @@ ic_private void completions_free(completions_t* cms) {
         cms->count = 0;
         cms->len = 0;
     }
-    mem_free(cms->mem, cms);  // free ourselves
+    mem_free(cms->mem, cms);
 }
 
-// Escape bbcode control characters so completion metadata cannot inject styles.
-static char* completions_escape_bbcode(alloc_t* mem, const char* text) {
-    if (text != NULL && *text == IC_COMPLETION_DISPLAY_TRUSTED_PREFIX) {
-        return mem_strdup(mem, text + 1);
-    }
+// Escape bbcode markup and replace C0, DEL, and UTF-8 C1 controls so outside text
+// cannot inject styles or terminal sequences. Menus keep tabs and newlines to show
+// multiline candidates.
+static char* escape_bbcode(alloc_t* mem, const char* text, bool replace_all_controls) {
     if (text == NULL) {
         return NULL;
     }
     const ssize_t len = ic_strlen(text);
-    if (len <= 0) {
-        return mem_strdup(mem, text);
-    }
-
-    ssize_t extra = 0;
-    for (ssize_t i = 0; i < len; i++) {
-        char ch = text[i];
-        if (ch == '[' || ch == '\\') {
-            extra++;
-        }
-    }
-
-    if (extra == 0) {
-        return mem_strdup(mem, text);
-    }
-
-    char* escaped = mem_malloc_tp_n(mem, char, len + extra + 1);
+    char* escaped = mem_malloc_tp_n(mem, char, 2 * len + 1);
     if (escaped == NULL) {
         return NULL;
     }
 
     char* dest = escaped;
     for (ssize_t i = 0; i < len; i++) {
-        unsigned char uch = (unsigned char)text[i];
+        const unsigned char uch = (unsigned char)text[i];
         char ch = (char)uch;
-        if (uch < 0x20 || uch == 0x7F) {
+        if (uch == 0xC2 && i + 1 < len && (unsigned char)text[i + 1] >= 0x80 &&
+            (unsigned char)text[i + 1] <= 0x9F) {
+            ch = ' ';
+            i++;
+        } else if (uch == 0x7F ||
+                   (uch < 0x20 && (replace_all_controls || (uch != '\n' && uch != '\t')))) {
             ch = ' ';
         }
         if (ch == '[' || ch == '\\') {
@@ -143,7 +130,17 @@ static char* completions_escape_bbcode(alloc_t* mem, const char* text) {
     return escaped;
 }
 
+ic_public char* ic_escape_bbcode(const char* text) {
+    ic_env_t* env = ic_get_env();
+    return (env == NULL ? NULL : escape_bbcode(env->mem, text, true));
+}
+
 ic_private void completions_clear(completions_t* cms) {
+    if (cms->poll != NULL) {
+        (void)cms->poll(cms->poll_arg, true);
+        cms->poll = NULL;
+        cms->poll_arg = NULL;
+    }
     if (cms->count > 0 && cms->replacement_index != NULL) {
         memset(cms->replacement_index, 0,
                cms->replacement_index_capacity * sizeof(*cms->replacement_index));
@@ -179,19 +176,19 @@ static bool completions_set_entry(completions_t* cms, completion_t* cm, const ch
     }
     const char* display_text = (display != NULL ? display : replacement);
     if (display_text != NULL) {
-        new_display = completions_escape_bbcode(cms->mem, display_text);
+        new_display = escape_bbcode(cms->mem, display_text, false);
         if (new_display == NULL) {
             goto fail;
         }
     }
     if (help != NULL) {
-        new_help = completions_escape_bbcode(cms->mem, help);
+        new_help = escape_bbcode(cms->mem, help, false);
         if (new_help == NULL) {
             goto fail;
         }
     }
     if (source != NULL) {
-        new_source = completions_escape_bbcode(cms->mem, source);
+        new_source = escape_bbcode(cms->mem, source, false);
         if (new_source == NULL) {
             goto fail;
         }
@@ -345,7 +342,7 @@ ic_private bool completions_add(completions_t* cms, const char* replacement, con
 }
 
 static completion_t* completions_get(completions_t* cms, ssize_t index) {
-    if (index < 0 || cms->count <= 0 || index >= cms->count) {
+    if (index < 0 || index >= cms->count) {
         return NULL;
     }
     return &cms->elems[index];
@@ -392,7 +389,7 @@ ic_private bool completions_all_sources_equal(completions_t* cms, const char* so
     }
     for (ssize_t i = 0; i < cms->count; ++i) {
         completion_t* cm = completions_get(cms, i);
-        if (cm == NULL || cm->source == NULL) {
+        if (cm->source == NULL) {
             return false;
         }
         if (strcmp(cm->source, source) != 0) {
@@ -540,12 +537,44 @@ ic_public const char* ic_completion_input(ic_completion_env_t* cenv, long* curso
     return cenv->input;
 }
 
-ic_public void* ic_completion_arg(const ic_completion_env_t* cenv) {
-    return (cenv == NULL ? NULL : cenv->env->completions->completer_arg);
-}
-
 ic_public bool ic_completion_is_hint(const ic_completion_env_t* cenv) {
     return cenv != NULL && cenv->is_hint;
+}
+
+ic_public bool ic_completion_can_defer(const ic_completion_env_t* cenv) {
+    return cenv != NULL && !cenv->is_hint && cenv->env->current_editor != NULL;
+}
+
+ic_public bool ic_set_completion_poll(ic_completion_env_t* cenv, ic_completion_poll_fun_t* poll,
+                                      void* arg, bool adds_candidates) {
+    if (!ic_completion_can_defer(cenv) || poll == NULL) {
+        return false;
+    }
+    completions_t* cms = cenv->env->completions;
+    if (cms->regenerating || cms->poll != NULL) {
+        return false;
+    }
+    cms->poll = poll;
+    cms->poll_arg = arg;
+    cms->adds_candidates = adds_candidates;
+    return true;
+}
+
+ic_private bool completions_has_pending(const completions_t* cms) {
+    return cms->poll != NULL;
+}
+
+ic_private bool completions_awaits_candidates(const completions_t* cms) {
+    return completions_has_pending(cms) && cms->adds_candidates;
+}
+
+ic_private bool completions_poll(completions_t* cms) {
+    if (cms->poll == NULL || !cms->poll(cms->poll_arg, false)) {
+        return false;
+    }
+    cms->poll = NULL;
+    cms->poll_arg = NULL;
+    return true;
 }
 
 ic_public bool ic_has_completions(const ic_completion_env_t* cenv) {
@@ -557,7 +586,8 @@ ic_public bool ic_stop_completing(const ic_completion_env_t* cenv) {
 }
 
 static ssize_t completion_apply(completion_t* cm, stringbuf_t* sbuf, ssize_t pos) {
-    if (cm == NULL) {
+    // a completer can pass a negative delete count through ic_add_completion_prim().
+    if (cm == NULL || cm->replacement == NULL || cm->delete_before < 0 || cm->delete_after < 0) {
         return IC_COMP_APPLY_FAIL;
     }
     debug_msg("completion: apply: %s at %zd\n", cm->replacement, pos);
@@ -587,13 +617,6 @@ ic_private ssize_t completions_apply(completions_t* cms, ssize_t index, stringbu
                                      ssize_t pos) {
     completion_t* cm = completions_get(cms, index);
     return completion_apply(cm, sbuf, pos);
-}
-
-ic_private void completions_sort(completions_t* cms) {
-    if (cms == NULL) {
-        return;
-    }
-    // preserve insertion order; intentionally no sorting
 }
 
 #define IC_MAX_PREFIX (256)
@@ -743,33 +766,9 @@ ic_private ssize_t completions_apply_longest_prefix(completions_t* cms, stringbu
     return newpos;
 }
 
-//-------------------------------------------------------------
-// Completer functions
-//-------------------------------------------------------------
-
-ic_public bool ic_add_completions(ic_completion_env_t* cenv, const char* prefix,
-                                  const char** completions) {
-    for (const char** pc = completions; *pc != NULL; pc++) {
-        if (ic_istarts_with(*pc, prefix) && (!ic_add_completion_ex(cenv, *pc, NULL, NULL))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-ic_public bool ic_add_completion(ic_completion_env_t* cenv, const char* replacement) {
-    return ic_add_completion_ex(cenv, replacement, NULL, NULL);
-}
-
 ic_public bool ic_add_completion_ex(ic_completion_env_t* cenv, const char* replacement,
                                     const char* display, const char* help) {
     return ic_add_completion_prim(cenv, replacement, display, help, 0, 0);
-}
-
-ic_public bool ic_add_completion_ex_with_source(ic_completion_env_t* cenv, const char* replacement,
-                                                const char* display, const char* help,
-                                                const char* source) {
-    return ic_add_completion_prim_with_source(cenv, replacement, display, help, source, 0, 0);
 }
 
 ic_public bool ic_add_completion_prim(ic_completion_env_t* cenv, const char* replacement,
@@ -820,7 +819,6 @@ static ssize_t completions_generate_internal(struct ic_env_s* env, completions_t
         return 0;
     }
 
-    // set up env
     ic_completion_env_t cenv;
     cenv.env = env;
     cenv.is_hint = is_hint;
@@ -841,10 +839,8 @@ static ssize_t completions_generate_internal(struct ic_env_s* env, completions_t
     cms->input = mem_strdup(cms->mem, input);
     cms->input_pos = pos;
 
-    // and complete
     cms->completer(&cenv, prefix);
 
-    // restore
     if (prefix_alloc != NULL) {
         mem_free(cms->mem, prefix_alloc);
     }
@@ -856,17 +852,21 @@ ic_private ssize_t completions_generate(struct ic_env_s* env, completions_t* cms
     return completions_generate_internal(env, cms, input, pos, max, false);
 }
 
+ic_private ssize_t completions_regenerate(struct ic_env_s* env, completions_t* cms,
+                                          const char* input, ssize_t pos, ssize_t max) {
+    cms->regenerating = true;
+    const ssize_t count = completions_generate_internal(env, cms, input, pos, max, false);
+    cms->regenerating = false;
+    return count;
+}
+
 ic_private ssize_t completions_generate_hint(struct ic_env_s* env, completions_t* cms,
                                              const char* input, ssize_t pos, ssize_t max) {
     return completions_generate_internal(env, cms, input, pos, max, true);
 }
 
-// The default completer is no completion is set
+// The default completer when no completer is set
 static void default_filename_completer(ic_completion_env_t* cenv, const char* prefix) {
-#ifdef _WIN32
-    const char sep = '\\';
-#else
     const char sep = '/';
-#endif
     ic_complete_filename(cenv, prefix, sep, ".", NULL);
 }

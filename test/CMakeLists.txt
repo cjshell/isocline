@@ -15,6 +15,13 @@ set_target_properties(
 
 add_test(NAME isocline_colors COMMAND isocline_test_colors)
 
+add_executable(isocline_test_library single_header_test.c)
+target_link_libraries(isocline_test_library PRIVATE isocline::isocline)
+add_test(
+    NAME isocline_library
+    COMMAND isocline_test_library "${CMAKE_CURRENT_SOURCE_DIR}/single_header_input.txt"
+)
+
 # Build from an isolated copy: the single header must need no library sources,
 # internal include directories, or prebuilt isocline library.
 set(ISOCLINE_SINGLE_HEADER_TEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/single-header")

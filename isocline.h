@@ -384,7 +384,7 @@ Isocline C API reference.
 Isocline is a pure C library that can be used as an alternative to the GNU
 readline library.
 
-See the [Github repository](https://github.com/cadenfinley/isocline#readme)
+See the [GitHub repository](https://github.com/cjshell/isocline#readme)
 for general information and building the library.
 
 Contents:
@@ -10113,12 +10113,12 @@ static const help_line_t help_lines[] = {
 
 static const char* help_initial =
     "[ic-info]"
-    "Isocline v1.0, copyright (c) 2021 Daan Leijen.\n"
-    "Largely Modified by Caden Finley 2025 for CJ's Shell.\n"
+    "Isocline for CJ's Shell, copyright (c) 2026 Caden Finley.\n"
+    "Original Isocline, copyright (c) 2021 Daan Leijen.\n"
     "This distribution of isocline is a fork of <[url]https://github.com/daanx/isocline[/url]>\n"
     "This is free software; you can redistribute it and/or\n"
     "modify it under the terms of the MIT License.\n"
-    "See <[url]https://github.com/cadenfinley/isocline[/url]> for further "
+    "See <[url]https://github.com/cjshell/isocline[/url]> for further "
     "information.\n"
     "We use ^<key> as a shorthand for ctrl-<key>.\n"
     "\n"

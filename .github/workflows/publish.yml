@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: isocline-${{ inputs.tag || github.ref_name }}
+  group: isocline-${{ inputs.tag && format('publish/{0}', inputs.tag) || github.ref_name }}
   cancel-in-progress: false
 
 jobs:

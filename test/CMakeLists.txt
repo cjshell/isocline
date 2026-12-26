@@ -49,6 +49,15 @@ target_link_libraries(isocline_test_single_header PRIVATE Threads::Threads)
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(isocline_test_single_header PRIVATE -Wall -Wextra -Werror)
 endif()
+# Keep GCC diagnostics visible for unmodified cjsh snapshots, including older releases.
+# The public API client still treats every warning as an error.
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 8)
+    set_source_files_properties(
+        "${ISOCLINE_SINGLE_HEADER_TEST_DIR}/single_header_impl.c"
+        PROPERTIES COMPILE_OPTIONS
+        "-Wno-error=type-limits;-Wno-error=unused-result;-Wno-error=stringop-truncation;-Wno-error=format-truncation"
+    )
+endif()
 set_target_properties(
     isocline_test_single_header
     PROPERTIES

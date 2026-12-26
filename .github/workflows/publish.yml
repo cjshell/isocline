@@ -41,7 +41,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Release jobs use the Intel pool. Regular CI tests Apple Silicon.
+        os: [ubuntu-latest, macos-15-intel]
     outputs:
       tree: ${{ steps.source.outputs.tree }}
     steps:

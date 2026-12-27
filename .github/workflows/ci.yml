@@ -142,7 +142,7 @@ jobs:
             -w /work \
             alpine:3.22 \
             sh -euxc '
-              apk add --no-cache bash binutils build-base cmake git ninja pkgconf python3
+              apk add --no-cache bash binutils build-base cmake git linux-headers ninja pkgconf python3
               cmake --preset release
               cmake --build --preset release --parallel 4
               ctest --preset release -j 4
@@ -150,7 +150,7 @@ jobs:
 
   macos-arm64:
     name: macOS Apple Silicon (Static, Shared, and ASan)
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

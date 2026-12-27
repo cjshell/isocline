@@ -34,6 +34,7 @@
 #include "common.h"
 
 ic_private alloc_t ic_default_allocator(void);
+ic_private void ic_env_set_string(ic_env_t* env, char** field, const char* value);
 
 // Shared helper used by the environment initializer and public setters
 // to update the prompt and continuation prompt markers consistently.

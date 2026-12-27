@@ -41,6 +41,9 @@ the revision record for this fork.
 
 - Develop the editor here. The [standalone library](https://github.com/cjshell/isocline)
   publishes the same source under the matching cjsh release tag.
+- Other programs use the public declarations in `src/isocline.h` and its key headers.
+  The standalone distribution offers a static library and a single header.
+  Test both formats when you change the C API.
 - Treat this as maintained project code: changes need review and tests under
   `tests/isocline/` or the relevant interactive shell suite.
 - Review applicable upstream fixes rather than replacing this directory with an

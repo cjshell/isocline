@@ -302,6 +302,24 @@ static ic_readline_result_t ic_readline_with_status_impl(const char* prompt_text
     return result;
 }
 
+ic_public const char* ic_readline_disposition_name(ic_readline_disposition_t disposition) {
+    switch (disposition) {
+        case IC_READLINE_DISPOSITION_SUBMIT:
+            return "submit";
+        case IC_READLINE_DISPOSITION_INTERRUPT:
+            return "interrupt";
+        case IC_READLINE_DISPOSITION_EOF:
+            return "eof";
+        case IC_READLINE_DISPOSITION_STOP:
+            return "stop";
+        case IC_READLINE_DISPOSITION_IDLE:
+            return "idle";
+        case IC_READLINE_DISPOSITION_ERROR:
+        default:
+            return "error";
+    }
+}
+
 ic_public ic_readline_result_t ic_readline_with_status(const char* prompt_text,
                                                        const char* inline_right_text,
                                                        const char* initial_input) {
@@ -314,6 +332,16 @@ ic_public ic_readline_result_t ic_readline_with_status_at_cursor(const char* pro
                                                                  size_t initial_cursor_pos) {
     return ic_readline_with_status_impl(prompt_text, inline_right_text, initial_input,
                                         initial_cursor_pos, true);
+}
+
+ic_public char* ic_readline(const char* prompt_text, const char* inline_right_text,
+                            const char* initial_input) {
+    return ic_readline_with_status(prompt_text, inline_right_text, initial_input).input;
+}
+
+ic_public bool ic_async_stop(void) {
+    ic_env_t* env = ic_get_env_if_initialized();
+    return env != NULL && env->tty != NULL && tty_code_pushback(env->tty, KEY_EVENT_INTERRUPT);
 }
 
 ic_public void ic_print_prompt(const char* prompt_text, bool continuation_line) {

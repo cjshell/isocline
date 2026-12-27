@@ -86,7 +86,7 @@ ic_private bool tty_discard_pushback(tty_t* tty);
 ic_private void tty_clear_typeahead_replay(tty_t* tty);
 ic_private ssize_t tty_typeahead_replay_count(const tty_t* tty);
 
-ic_private void tty_code_pushback(tty_t* tty, code_t c);
+ic_private bool tty_code_pushback(tty_t* tty, code_t c);
 ic_private bool code_is_ascii_char(code_t c, char* chr);
 ic_private bool code_is_unicode(code_t c, unicode_t* uchr);
 ic_private bool code_is_virt_key(code_t c);

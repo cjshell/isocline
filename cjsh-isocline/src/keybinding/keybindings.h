@@ -84,6 +84,8 @@ typedef enum ic_key_action_e
     IC_KEY_ACTION__MAX
 } ic_key_action_e;
 
+#define IC_KEY_ACTION_TOGGLE_MENU_CONTROLS IC_KEY_ACTION_SHOW_HELP
+
 #ifdef __cplusplus
 typedef ic_key_action_e ic_key_action_t;
 #else

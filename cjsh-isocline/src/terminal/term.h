@@ -30,6 +30,7 @@
 
 #ifndef IC_TERM_H
 #define IC_TERM_H
+#include <stdarg.h>
 #ifdef __cplusplus
 #include <cstdint>
 #else
@@ -122,6 +123,7 @@ ic_private void term_underline_color(term_t* term, ic_color_t color);
 
 ic_private attr_t term_get_attr(const term_t* term);
 ic_private void term_set_attr(term_t* term, attr_t attr);
+ic_private void term_vwritef(term_t* term, const char* fmt, va_list args);
 ic_private void term_write_formatted(term_t* term, const char* s, const attr_t* attrs);
 ic_private void term_write_formatted_n(term_t* term, const char* s, const attr_t* attrs, ssize_t n);
 

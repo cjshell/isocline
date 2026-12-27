@@ -42,17 +42,24 @@ static bool history_set_filename(history_t* h, const char* fname) {
 }
 
 ic_private void history_load_from(history_t* h, const char* fname, long max_entries) {
+    history_load_file(h, fname, max_entries, false);
+}
+
+ic_private void history_load_file(history_t* h, const char* fname, long max_entries, bool shared) {
+    h->shared = shared;
     history_store_release(h->disk_store);
     h->disk_store = NULL;
     h->disk_lock_gen = 0;
     h->has_disk_lock_gen = false;
     h->persistence_failed = false;  // An earlier failure does not disable the new storage.
-    mem_free(h->mem, h->fname);
+    // The caller can pass the path from ic_history_get_filename().
+    const char* previous = h->fname;
     h->fname = NULL;
 
     if (fname != NULL) {
         (void)history_set_filename(h, fname);
     }
+    mem_free(h->mem, previous);
 
     if (max_entries == 0) {
         h->max_entries = 0;
@@ -547,23 +554,42 @@ static bool history_trim_to_newest(char* buf, size_t* len, size_t* start, ssize_
     return true;
 }
 
-// Read the end of the file that holds the newest `want` records, or the full file when `want` is
-// negative. *start_out is the file offset of the buffer.
-static bool history_read_file_to_buffer(alloc_t* mem, const char* fname, ssize_t want,
-                                        char** buf_out, size_t* len_out, size_t* start_out,
-                                        struct stat* st_out, bool* has_status_out,
-                                        bool* missing_out) {
+// A shared file can have a large empty prefix. Locate its end with bounded storage.
+static bool history_find_data_start(int fd, size_t size, size_t* start) {
+    char buf[16384];
+    *start = 0;
+    while (*start < size) {
+        const size_t remaining = size - *start;
+        const ssize_t n =
+            pread(fd, buf, remaining < sizeof(buf) ? remaining : sizeof(buf), (off_t)*start);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return false;
+        }
+        size_t i = 0;
+        while (i < (size_t)n && buf[i] == '\n') {
+            ++i;
+        }
+        *start += i;
+        if (i < (size_t)n) {
+            break;
+        }
+    }
+    return true;
+}
+
+// Read the end of the file that holds the newest records.
+static bool history_read_file_to_buffer(history_store_t* store, const char* fname, ssize_t want,
+                                        char** buf_out, size_t* len_out) {
+    alloc_t* mem = store->mem;
     *buf_out = NULL;
     *len_out = 0;
-    *start_out = 0;
-    *has_status_out = false;
-    *missing_out = false;
-
     // Open without blocking and check the opened file so a FIFO cannot hang the reader.
     const int fd = open(fname, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOENT) {
-            *missing_out = true;
             return true;
         }
         return false;
@@ -578,9 +604,14 @@ static bool history_read_file_to_buffer(alloc_t* mem, const char* fname, ssize_t
 
     const size_t size =
         (st.st_size > 0 && (uintmax_t)st.st_size < (uintmax_t)SSIZE_MAX) ? (size_t)st.st_size : 0;
-    size_t span = (want < 0 || (size_t)want > size / 128) ? size : (size_t)want * 128;
+    if (size > 65536 && !history_find_data_start(fd, size, &store->data_start)) {
+        (void)close(fd);
+        return false;
+    }
+    const size_t available = size - store->data_start;
+    size_t span = (want < 0 || (size_t)want > available / 128) ? available : (size_t)want * 128;
     if (span < 65536) {
-        span = size < 65536 ? size : 65536;
+        span = available < 65536 ? available : 65536;
     }
     char* buf = NULL;
     size_t len = 0;
@@ -608,17 +639,18 @@ static bool history_read_file_to_buffer(alloc_t* mem, const char* fname, ssize_t
             }
             len += (size_t)nread;
         }
-        if (start == 0 || history_trim_to_newest(buf, &len, &start, want)) {
+        if (start == store->data_start || history_trim_to_newest(buf, &len, &start, want)) {
             break;
         }
         mem_free(mem, buf);
-        span = span > size / 2 ? size : span * 2;
+        span = span > available / 2 ? available : span * 2;
     }
     buf[len] = '\0';
 
     struct stat final_status;
-    *has_status_out = fstat(fd, &final_status) == 0 && history_file_same(&st, &final_status, true);
-    *st_out = st;
+    store->has_file_status =
+        fstat(fd, &final_status) == 0 && history_file_same(&st, &final_status, true);
+    store->file_status = st;
     const bool close_ok = (close(fd) == 0);
     if (!close_ok) {
         mem_free(mem, buf);
@@ -626,7 +658,8 @@ static bool history_read_file_to_buffer(alloc_t* mem, const char* fname, ssize_t
     }
     *buf_out = buf;
     *len_out = len;
-    *start_out = start;
+    store->file_exists = true;
+    store->window_start = start;
     return true;
 }
 
@@ -717,6 +750,9 @@ static bool history_parse_records(history_t* h, history_store_t* store, const ch
         const size_t line_len = nl != NULL ? (size_t)(nl - line) : len - pos;
         pos += line_len + (nl != NULL ? 1 : 0);
         entry.counted = strspn(line, "\r") < line_len;
+        if (entry.foreign && entry.counted) {
+            h->shared = true;
+        }
         store->window_records += entry.counted ? 1 : 0;
 
         if (!history_decode_command_line_arena(h->mem, &store->arena, line, line_len,
@@ -741,16 +777,12 @@ static bool history_parse_records(history_t* h, history_store_t* store, const ch
 static bool history_load_records(history_t* h, history_store_t* store, ssize_t want) {
     char* buf = NULL;
     size_t len = 0;
-    bool missing = false;
-    if (!history_read_file_to_buffer(h->mem, h->fname, want, &buf, &len, &store->window_start,
-                                     &store->file_status, &store->has_file_status, &missing)) {
+    if (!history_read_file_to_buffer(store, h->fname, want, &buf, &len)) {
         return false;
     }
-    if (missing) {
+    if (!store->file_exists) {
         return true;
     }
-
-    store->file_exists = true;
     store->loaded_bytes = len;
     store->missing_newline = len > 0 && buf[len - 1] != '\n';
     store->needs_rewrite = store->missing_newline;
@@ -794,7 +826,7 @@ static bool history_collect_disk_entries(history_t* h, history_store_t** store_o
             *store_out = store;
             return true;
         }
-        if (store->window_start == 0 || store->count >= h->max_entries) {
+        if (store->window_start == store->data_start || store->count >= h->max_entries) {
             break;
         }
         // Some records do not decode. Load more of the file to get enough entries.
@@ -803,7 +835,7 @@ static bool history_collect_disk_entries(history_t* h, history_store_t** store_o
     }
 
     history_read_lock_info(h->fname, &store->file_status, &store->file_limit, &store->file_records);
-    if (store->window_start == 0) {
+    if (store->window_start == store->data_start) {
         store->file_records = store->window_records;
     }
     // Records past the limit of the last writer stay hidden, also for a reader with a larger limit.
@@ -1016,6 +1048,39 @@ ic_public long ic_history_file_limit(const char* fname) {
     return (long)limit;
 }
 
+// Empty lines cannot become history commands or timestamp headers in either shell.
+static bool history_erase_range(int fd, size_t start, size_t end) {
+    char empty[16384];
+    memset(empty, '\n', sizeof(empty));
+    while (start < end) {
+        const size_t len = end - start < sizeof(empty) ? end - start : sizeof(empty);
+        const ssize_t written = pwrite(fd, empty, len, (off_t)start);
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            return false;
+        }
+        start += (size_t)written;
+    }
+    return true;
+}
+
+// A short append can race with a complete append from Bash. The descriptor offset identifies
+// our bytes even after another descriptor changes the size of the file.
+static bool history_append_bytes(history_t* h, int fd, const char* data, size_t len) {
+    ssize_t written;
+    do {
+        written = write(fd, data, len);
+    } while (written < 0 && errno == EINTR);
+    if (written > 0 && (size_t)written < len) {
+        const off_t end = lseek(fd, 0, SEEK_CUR);
+        h->file_changed = end >= written && fcntl(fd, F_SETFL, 0) == 0 &&
+                          history_erase_range(fd, (size_t)(end - written), (size_t)end);
+    }
+    return written == (ssize_t)len;
+}
+
 static bool history_append_single_entry(history_t* h, history_store_t* store,
                                         history_entry_t* new_entry, const char* record_buf,
                                         size_t record_len, bool* appended_out) {
@@ -1061,15 +1126,9 @@ static bool history_append_single_entry(history_t* h, history_store_t* store,
     }
 
     // Write the small formatted record in one syscall under the file lock.
-    const ssize_t wrote = write(fd, record_buf, record_len);
-    if (wrote != (ssize_t)record_len) {
-        // Remove a partial record, unless another program also wrote to the file.
-        if (wrote > 0 && fstat(fd, &opened_status) == 0 &&
-            (size_t)opened_status.st_size == old_len + (size_t)wrote) {
-            (void)!ftruncate(fd, (off_t)old_len);
-        }
+    if (!history_append_bytes(h, fd, record_buf, record_len)) {
         (void)close(fd);
-        return true;
+        return false;
     }
     if (fsync(fd) != 0) {
         (void)close(fd);
@@ -1202,8 +1261,8 @@ static bool history_count_file(history_t* h, history_store_t* store) {
     }
     history_scan_t scan = {0};
     // The store removes only records that it loaded, so no range is omitted in this part.
-    const bool ok =
-        history_visit_file(file, store, 0, store->window_start, history_scan_data, &scan);
+    const bool ok = history_visit_file(file, store, store->data_start, store->window_start,
+                                       history_scan_data, &scan);
     (void)fclose(file);
     if (ok) {
         store->file_records = scan.count + store->window_records;
@@ -1226,6 +1285,11 @@ static bool history_find_first_kept(history_t* h, history_store_t* store, FILE* 
     if (file == NULL || (keep < 0 && store->file_limit <= 0)) {
         return true;
     }
+    if (keep == 0) {
+        *offset = (size_t)store->file_status.st_size;
+        store->file_records = 0;
+        return true;
+    }
     if (!history_count_file(h, store)) {
         return false;
     }
@@ -1236,7 +1300,7 @@ static bool history_find_first_kept(history_t* h, history_store_t* store, FILE* 
     }
     // The lock file can give a wrong count, so count again before the removal of records.
     history_scan_t all = {0};
-    if (!history_visit_file(file, store, 0, size, history_scan_data, &all)) {
+    if (!history_visit_file(file, store, store->data_start, size, history_scan_data, &all)) {
         return false;
     }
     store->file_records = all.count;
@@ -1245,10 +1309,10 @@ static bool history_find_first_kept(history_t* h, history_store_t* store, FILE* 
         return true;
     }
     history_scan_t scan = {.stop = discard};
-    if (!history_visit_file(file, store, 0, size, history_scan_data, &scan)) {
+    if (!history_visit_file(file, store, store->data_start, size, history_scan_data, &scan)) {
         return false;
     }
-    *offset = scan.stopped && keep != 0 ? scan.stop_offset : size;
+    *offset = scan.stopped ? scan.stop_offset : size;
     store->file_records -= scan.count;
     return true;
 }
@@ -1406,6 +1470,48 @@ static bool history_move_late_records(history_t* h, int old_file, off_t offset, 
     return ok;
 }
 
+// Bash can retain an append descriptor after a rename. Keep its inode and all bytes after the
+// snapshot. Only a clear operation or a zero limit can discard the entire file.
+static bool history_write_shared(history_t* h, const history_store_t* store,
+                                 const history_bytebuf_t* records, size_t first_kept, bool clear,
+                                 struct stat* status) {
+    int flags = O_WRONLY | O_APPEND | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW;
+    if (!store->file_exists) {
+        flags |= store->replace_file ? O_CREAT : O_CREAT | O_EXCL;
+    }
+    const int fd = open(h->fname, flags, 0600);
+    if (fd < 0) {
+        h->file_changed = errno == EEXIST || errno == ENOENT;
+        return false;
+    }
+    bool ok = fstat(fd, status) == 0 && S_ISREG(status->st_mode);
+    if (ok && store->file_exists && !history_file_same(&store->file_status, status, true)) {
+        h->file_changed = true;
+        ok = false;
+    }
+    if (ok && (status->st_mode & 07777) != 0600) {
+        ok = fchmod(fd, 0600) == 0;
+    }
+    if (ok && clear) {
+        ok = ftruncate(fd, 0) == 0;
+    }
+    if (ok && records->len > 0) {
+        ok = history_append_bytes(h, fd, records->data, records->len);
+    }
+    if (ok && !clear && (first_kept > 0 || store->omitted_count > 0)) {
+        // On Linux, pwrite with O_APPEND ignores the specified offset.
+        ok = fcntl(fd, F_SETFL, 0) == 0 && history_erase_range(fd, store->data_start, first_kept);
+        for (ssize_t i = 0; ok && i < store->omitted_count; ++i) {
+            const history_range_t* range = &store->omitted[i];
+            if (range->end > first_kept) {
+                ok = history_erase_range(fd, range->start, range->end);
+            }
+        }
+    }
+    ok = ok && fsync(fd) == 0 && fstat(fd, status) == 0;
+    return close(fd) == 0 && ok;
+}
+
 // Replace the file with a copy that has no omitted ranges, keeps the newest `keep` records, and
 // ends with the unsaved entries. The copy keeps all other data, also the records that the store
 // did not load. A negative `keep` keeps all records.
@@ -1443,6 +1549,11 @@ static bool history_write_store(history_t* h, history_store_t* store, ssize_t ke
     size_t first_kept = 0;
     history_bytebuf_t records = {.mem = h->mem, .data = NULL, .len = 0, .cap = 0};
     bool ok = history_find_first_kept(h, store, source, keep, unsaved, &first_kept);
+    if (ok && h->shared && store->missing_newline &&
+        first_kept < (size_t)store->file_status.st_size) {
+        ok = history_bytebuf_append_char(&records, '\n');
+        cache_result = false;
+    }
     ssize_t dropped = 0;
     while (dropped < first_unsaved && store->entries[dropped].raw_offset < first_kept) {
         store->window_records -= store->entries[dropped].counted ? 1 : 0;
@@ -1457,45 +1568,60 @@ static bool history_write_store(history_t* h, history_store_t* store, ssize_t ke
     }
 
     char* temporary = NULL;
-    FILE* file = ok ? history_create_temporary(h, &temporary) : NULL;
-    ok = file != NULL;
+    FILE* file = ok && !h->shared ? history_create_temporary(h, &temporary) : NULL;
     struct stat written_status;
     bool have_written_status = false;
     history_copy_t copy = {.file = file, .written = 0};
-    if (ok) {
-        const size_t size = (size_t)store->file_status.st_size;
-        ok = source == NULL ||
-             history_visit_file(source, store, first_kept, size, history_copy_data, &copy);
-        if (ok && source != NULL && store->missing_newline && copy.written > 0) {
-            ok = fputc('\n', file) != EOF;
-            copy.written++;
+    if (h->shared) {
+        const bool clear = store->replace_file || keep == 0;
+        ok = ok && history_write_shared(h, store, &records, first_kept, clear, &written_status);
+        copy.written = clear ? 0 : (size_t)store->file_status.st_size;
+        have_written_status = ok && (size_t)written_status.st_size == copy.written + records.len;
+        if (clear || first_kept > store->data_start) {
+            store->data_start = clear ? 0 : first_kept;
         }
-        ok = ok && (records.len == 0 || fwrite(records.data, 1, records.len, file) == records.len);
-        ok = fflush(file) == 0 && ferror(file) == 0 && ok;
-        ok = ok && fsync(fileno(file)) == 0;
-        have_written_status = ok && fstat(fileno(file), &written_status) == 0;
-        ok = fclose(file) == 0 && ok;
+        // All retained records still start at their original offsets.
+        first_kept = 0;
+        store->omitted_count = 0;
+    } else {
+        store->data_start = 0;
+        ok = file != NULL;
+        if (ok) {
+            const size_t size = (size_t)store->file_status.st_size;
+            ok = source == NULL ||
+                 history_visit_file(source, store, first_kept, size, history_copy_data, &copy);
+            if (ok && source != NULL && store->missing_newline && copy.written > 0) {
+                ok = fputc('\n', file) != EOF;
+                copy.written++;
+            }
+            ok = ok &&
+                 (records.len == 0 || fwrite(records.data, 1, records.len, file) == records.len);
+            ok = fflush(file) == 0 && ferror(file) == 0 && ok;
+            ok = ok && fsync(fileno(file)) == 0;
+            have_written_status = ok && fstat(fileno(file), &written_status) == 0;
+            ok = fclose(file) == 0 && ok;
+        }
+        // A program that does not use the lock can change the file during the copy.
+        const bool unchanged = !ok || history_file_unchanged(h, store);
+        if (ok && unchanged) {
+            ok = rename(temporary, h->fname) == 0;
+        }
+        if (temporary != NULL && (!ok || !unchanged)) {
+            (void)remove(temporary);
+        }
+        mem_free(h->mem, temporary);
+        ok = ok && unchanged;
     }
     mem_free(h->mem, records.data);
-
-    // A program that does not use the lock can change the file during the copy.
-    const bool unchanged = !ok || history_file_unchanged(h, store);
-    if (ok && unchanged) {
-        ok = rename(temporary, h->fname) == 0;
-    }
-    if (temporary != NULL && (!ok || !unchanged)) {
-        (void)remove(temporary);
-    }
-    mem_free(h->mem, temporary);
     if (source != NULL) {
         bool moved = false;
-        if (ok && unchanged) {
+        if (ok && !h->shared) {
             ok = history_move_late_records(h, fileno(source), store->file_status.st_size, &moved);
         }
         (void)fclose(source);
         cache_result = cache_result && !moved;
     }
-    if (!ok || !unchanged) {
+    if (!ok) {
         return false;
     }
 

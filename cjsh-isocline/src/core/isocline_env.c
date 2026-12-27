@@ -84,26 +84,36 @@ ic_private void ic_env_apply_prompt_markers(ic_env_t* env, const char* prompt_ma
     if (continuation_prompt_marker == NULL) {
         continuation_prompt_marker = prompt_marker;
     }
+    // Either argument can refer to either current marker.
+    char* primary = mem_strdup(env->mem, prompt_marker);
+    char* continuation = mem_strdup(env->mem, continuation_prompt_marker);
+    if (primary == NULL || continuation == NULL) {
+        mem_free(env->mem, primary);
+        mem_free(env->mem, continuation);
+        return;
+    }
     mem_free(env->mem, env->prompt_marker);
     mem_free(env->mem, env->cprompt_marker);
-    env->prompt_marker = mem_strdup(env->mem, prompt_marker);
-    env->cprompt_marker = mem_strdup(env->mem, continuation_prompt_marker);
+    env->prompt_marker = primary;
+    env->cprompt_marker = continuation;
+}
+
+ic_private void ic_env_set_string(ic_env_t* env, char** field, const char* value) {
+    char* copy = mem_strdup(env->mem, value);
+    if (value == NULL || copy != NULL) {
+        mem_free(env->mem, *field);
+        *field = copy;
+    }
 }
 
 ic_private void ic_env_apply_history_search_prompt(ic_env_t* env, const char* prompt_text) {
-    if (prompt_text == NULL) {
-        prompt_text = ic_default_history_search_prompt;
-    }
-    mem_free(env->mem, env->history_search_prompt);
-    env->history_search_prompt = mem_strdup(env->mem, prompt_text);
+    ic_env_set_string(env, &env->history_search_prompt,
+                      prompt_text == NULL ? ic_default_history_search_prompt : prompt_text);
 }
 
 ic_private void ic_env_apply_command_palette_prompt(ic_env_t* env, const char* prompt_text) {
-    if (prompt_text == NULL) {
-        prompt_text = ic_default_command_palette_prompt;
-    }
-    mem_free(env->mem, env->command_palette_prompt);
-    env->command_palette_prompt = mem_strdup(env->mem, prompt_text);
+    ic_env_set_string(env, &env->command_palette_prompt,
+                      prompt_text == NULL ? ic_default_command_palette_prompt : prompt_text);
 }
 
 ic_private const char* ic_env_get_history_search_prompt(ic_env_t* env) {

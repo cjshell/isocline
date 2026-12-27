@@ -538,7 +538,7 @@ static bool tty_code_pop(tty_t* tty, code_t* code) {
     return popped;
 }
 
-ic_private void tty_code_pushback(tty_t* tty, code_t c) {
+ic_private bool tty_code_pushback(tty_t* tty, code_t c) {
     tty_push_lock();
     const bool pushed = tty->push_count < TTY_PUSH_MAX;
     if (pushed) {
@@ -549,6 +549,7 @@ ic_private void tty_code_pushback(tty_t* tty, code_t c) {
     if (pushed) {
         tty_wakeup(tty);
     }
+    return pushed;
 }
 
 ic_private bool tty_cpop(tty_t* tty, uint8_t* c) {

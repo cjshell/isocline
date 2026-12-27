@@ -251,11 +251,17 @@ typedef uint32_t ic_keycode_t;
 #define IC_KEY_EVENT_INTERRUPT (IC_KEY_EVENT_BASE + 13)
 #define IC_KEY_EVENT_COMPLETION_READY (IC_KEY_EVENT_BASE + 14)
 
-// Modified navigation keys
+// Convenience macros (mirroring legacy names)
+#define IC_KEY_CTRL_UP (IC_KEY_WITH_CTRL(IC_KEY_UP))
+#define IC_KEY_CTRL_DOWN (IC_KEY_WITH_CTRL(IC_KEY_DOWN))
 #define IC_KEY_CTRL_LEFT (IC_KEY_WITH_CTRL(IC_KEY_LEFT))
 #define IC_KEY_CTRL_RIGHT (IC_KEY_WITH_CTRL(IC_KEY_RIGHT))
 #define IC_KEY_CTRL_HOME (IC_KEY_WITH_CTRL(IC_KEY_HOME))
 #define IC_KEY_CTRL_END (IC_KEY_WITH_CTRL(IC_KEY_END))
+#define IC_KEY_CTRL_DEL (IC_KEY_WITH_CTRL(IC_KEY_DEL))
+#define IC_KEY_CTRL_PAGEUP (IC_KEY_WITH_CTRL(IC_KEY_PAGEUP))
+#define IC_KEY_CTRL_PAGEDOWN (IC_KEY_WITH_CTRL(IC_KEY_PAGEDOWN))
+#define IC_KEY_CTRL_INS (IC_KEY_WITH_CTRL(IC_KEY_INS))
 
 #define IC_KEY_SHIFT_TAB (IC_KEY_WITH_SHIFT(IC_KEY_TAB))
 
@@ -313,6 +319,8 @@ typedef enum ic_key_action_e
     IC_KEY_ACTION__MAX
 } ic_key_action_e;
 
+#define IC_KEY_ACTION_TOGGLE_MENU_CONTROLS IC_KEY_ACTION_SHOW_HELP
+
 #ifdef __cplusplus
 typedef ic_key_action_e ic_key_action_t;
 #else
@@ -338,9 +346,9 @@ typedef struct ic_key_binding_profile_info_s {
 #endif  // IC_KEYBINDINGS_H
 /* End keybinding/keybindings.h */
 
-/// Token returned from ic_readline_with_status* when Ctrl+C is pressed with an empty buffer.
+/// Token returned from ic_readline* when Ctrl+C is pressed with an empty buffer.
 #define IC_READLINE_TOKEN_CTRL_C "<CTRL+C>"
-/// Token returned from ic_readline_with_status* when Ctrl+D is pressed with an empty buffer (EOF).
+/// Token returned from ic_readline* when Ctrl+D is pressed with an empty buffer (EOF).
 #define IC_READLINE_TOKEN_CTRL_D "<CTRL+D>"
 /// Delay for one deferred status callback, in milliseconds.
 #define IC_STATUS_MESSAGE_DEBOUNCE_MS 80
@@ -366,7 +374,8 @@ typedef enum ic_readline_disposition_e {
 /// Structured readline return value that includes terminal state metadata.
 typedef struct ic_readline_result_s {
     /// Heap-allocated input buffer returned by readline; free with ic_free().
-    /// This can contain IC_READLINE_TOKEN_CTRL_C / IC_READLINE_TOKEN_CTRL_D.
+    /// This can contain IC_READLINE_TOKEN_CTRL_C / IC_READLINE_TOKEN_CTRL_D for
+    /// compatibility with ic_readline().
     char* input;
     /// Structured return disposition for this readline cycle.
     ic_readline_disposition_t disposition;
@@ -397,6 +406,7 @@ Contents:
 - \ref helper
 - \ref completex
 - \ref term
+- \ref async
 - \ref alloc
 */
 
@@ -404,8 +414,10 @@ Contents:
 /// The basic readline interface.
 /// \{
 
-/// Read input from the user using rich editing abilities, and return structured
-/// status metadata alongside the optional input text.
+/// The original Isocline API uses 104 for version 1.0.4.
+#define IC_VERSION (104)
+
+/// Read input from the user using rich editing abilities.
 /// @param prompt_text   The prompt text, can be NULL for the default ("").
 ///   The displayed prompt becomes `prompt_text` followed by the `prompt_marker`
 ///   ("> ").
@@ -414,10 +426,10 @@ Contents:
 ///   input reaches this text, it will be overridden.
 /// @param initial_input Optional initial buffer contents. Pass NULL to start
 ///   with an empty buffer.
-/// @returns A structured result. If `result.input` is non-NULL it must be
-///   released with ic_free(). `result.input` is NULL on error. When the user
-///   presses ctrl+d or ctrl+c on an empty buffer, `result.input` holds the
-///   tokens `IC_READLINE_TOKEN_CTRL_D` and `IC_READLINE_TOKEN_CTRL_C`.
+/// @returns The input on success. Release it with `ic_free()`.
+///   Returns NULL on error. When the user presses ctrl+d or ctrl+c on an empty
+///   buffer the function returns the tokens `IC_READLINE_TOKEN_CTRL_D` and
+///   `IC_READLINE_TOKEN_CTRL_C` respectively so callers can react accordingly.
 ///
 /// If the standard input (`stdin`) has no editing capability
 /// (like a dumb terminal (e.g. `TERM`=`dumb`), running in a debugger, a pipe or
@@ -426,6 +438,16 @@ Contents:
 /// ic_set_prompt_marker(), \a ic_style_def()
 ///
 /// @see ic_set_prompt_marker(), ic_style_def()
+char* ic_readline(const char* prompt_text, const char* inline_right_text,
+                  const char* initial_input);
+
+/// Read input from the user and return structured status metadata alongside
+/// the optional input text.
+/// @param prompt_text Same as ic_readline().
+/// @param inline_right_text Same as ic_readline().
+/// @param initial_input Same as ic_readline().
+/// @returns A structured result. If `result.input` is non-NULL it must be
+///          released with ic_free().
 ic_readline_result_t ic_readline_with_status(const char* prompt_text, const char* inline_right_text,
                                              const char* initial_input);
 
@@ -435,6 +457,10 @@ ic_readline_result_t ic_readline_with_status_at_cursor(const char* prompt_text,
                                                        const char* inline_right_text,
                                                        const char* initial_input,
                                                        size_t initial_cursor_pos);
+
+/// Convert an ic_readline_disposition_t into a stable lowercase string.
+/// Returns one of: "submit", "interrupt", "eof", "stop", "idle", "error".
+const char* ic_readline_disposition_name(ic_readline_disposition_t disposition);
 
 /// Queue a single key event so it is processed before the next read.
 /// Returns `false` if the readline environment is not yet initialized.
@@ -650,11 +676,25 @@ bool ic_push_raw_input(const uint8_t* data, size_t length);
 /// Return `true` and store the key in `out_key` when a key arrives before timeout.
 bool ic_read_next_key_timeout(long timeout_ms, ic_keycode_t* out_key);
 
+/// Callback that decides if isocline may opportunistically capture currently
+/// queued terminal input for typeahead.
+/// Return true to allow capture, or false to leave stdin untouched.
+typedef bool(ic_typeahead_capture_allowed_fun_t)(void* arg);
+
 /// Enable or disable typeahead buffering. Returns the previous enabled state.
 /// When enabled, isocline can capture bytes already queued on stdin and seed
 /// the next readline session with them. A captured carriage return is replayed
 /// as Return (submit), while a captured line feed retains Ctrl+J behavior.
 bool ic_enable_typeahead(bool enable);
+
+/// Returns true when typeahead buffering is enabled.
+bool ic_typeahead_is_enabled(void);
+
+/// Set a callback used to gate opportunistic typeahead capture.
+/// Shells can use this to avoid stealing input while a foreground job owns
+/// stdin. Pass NULL to allow capture whenever typeahead is enabled.
+void ic_set_typeahead_capture_allowed_callback(ic_typeahead_capture_allowed_fun_t* callback,
+                                               void* arg);
 
 /// Capture currently queued terminal input into isocline's typeahead buffer.
 /// Returns true when any bytes were captured.
@@ -711,14 +751,17 @@ bool ic_set_cursor_pos(size_t pos);
 bool ic_request_submit(void);
 
 /// Preserve the current prompt and input as terminal output, then continue the
-/// active readline operation on a fresh copy of the same prompt. Optionally redraw the prompt
-/// being preserved before advancing. The fresh editable prompt restores the prompt and right
-/// prompt that were active before this call.
+/// active readline operation on a fresh copy of the same prompt.
 /// @param new_buffer Buffer for the fresh prompt. Pass NULL for an empty buffer.
+/// @returns true if the editor was advanced, false if no readline operation is active.
+bool ic_current_loop_advance(const char* new_buffer);
+
+/// Like ic_current_loop_advance(), but optionally redraw the prompt being preserved before
+/// advancing. The fresh editable prompt restores the prompt and right prompt that were active
+/// before this call.
 /// @param preserved_prompt Replacement prompt for the preserved input, or NULL to keep it.
 /// @param preserved_inline_right Replacement right prompt for the preserved input, or NULL to
 /// keep it. Pass an empty string to clear it.
-/// @returns true if the editor was advanced, false if no readline operation is active.
 bool ic_current_loop_advance_with_prompt(const char* new_buffer, const char* preserved_prompt,
                                          const char* preserved_inline_right);
 
@@ -737,8 +780,42 @@ bool ic_current_loop_reset(const char* new_buffer, const char* new_prompt,
 /// markup](https://github.com/daanx/isocline#bbcode-format).
 /// \{
 
+/// Print to the terminal while respection bbcode markup.
+/// Any unclosed tags are closed automatically at the end of the print.
+/// For example:
+/// ```
+/// ic_print("[b]bold, [i]bold and italic[/i], [red]red and bold[/][/b]
+/// default."); ic_print("[b]bold[/], [i b]bold and italic[/], [yellow on
+/// blue]yellow on blue background"); ic_style_add("em","i color=#888800");
+/// ic_print("[em]emphasis");
+/// ```
+/// Properties that can be assigned are:
+/// * `color=` _clr_, `bgcolor=` _clr_: where _clr_ is either a hex value
+/// `#`RRGGBB or `#`RGB, a
+///    standard HTML color name, or an ANSI palette name, like `ansi-maroon`,
+///    `ansi-default`, etc.
+/// * `bold`,`italic`,`reverse`,`underline`: can be `on` or `off`.
+/// * everything else is a style; all HTML and ANSI color names are also a style
+/// (so we can just use `red`
+///   instead of `color=red`, or `on red` instead of `bgcolor=red`), and there
+///   are the `b`, `i`, `u`, and `r` styles for bold, italic, underline, and
+///   reverse.
+///
+/// See [here](https://github.com/daanx/isocline#bbcode-format) for a
+/// description of the full bbcode format.
+void ic_print(const char* s);
+
 /// Print with bbcode markup ending with a newline.
+/// @see ic_print()
 void ic_println(const char* s);
+
+/// Print formatted with bbcode markup.
+/// @see ic_print()
+void ic_printf(const char* fmt, ...);
+
+/// Print formatted with bbcode markup.
+/// @see ic_print
+void ic_vprintf(const char* fmt, va_list args);
 
 /// Define or redefine a style.
 /// @param style_name The name of the style.
@@ -746,6 +823,13 @@ void ic_println(const char* s);
 ///   other styles. This is very useful to theme the output of a program
 ///   by assigning standard styles like `em` or `warning` etc.
 void ic_style_def(const char* style_name, const char* fmt);
+
+/// Start a global style that is only reset when calling a matching
+/// ic_style_close().
+void ic_style_open(const char* fmt);
+
+/// End a global style.
+void ic_style_close(void);
 
 /// \}
 
@@ -763,6 +847,10 @@ void ic_style_def(const char* style_name, const char* fmt);
 /// select the default (200). Values above IC_HISTORY_MAX_ENTRIES use that limit.
 void ic_set_history(const char* fname, long max_entries);
 
+/// Use this form when another program can append without the Isocline lock.
+/// Trimming preserves the file identity and replaces expired records with empty lines.
+void ic_set_shared_history(const char* fname, long max_entries);
+
 /// Set the maximum number of records in the history file. Call it before ic_set_history().
 /// Use -1 for no limit. Without this call, the file has the same limit as the editor.
 /// A load and ic_history_apply_file_limit() remove the oldest records past the limit. Between
@@ -779,8 +867,17 @@ void ic_history_apply_file_limit(void);
 /// Returns false, and removes nothing, when an entry does not exist or cannot be removed.
 bool ic_history_remove_at(const char* fname, long index, long count);
 
+/// Remove the last entry in the history.
+/// The last returned input from ic_readline() is automatically added to the
+/// history; this function removes it.
+void ic_history_remove_last(void);
+
 /// Clear the history.
 void ic_history_clear(void);
+
+/// Clear a history file under its lock. Pass NULL to clear the history of the editor.
+/// Return false if the lock or the write fails.
+bool ic_history_clear_file(const char* fname);
 
 /// Metadata key/value pair attached to a history entry.
 typedef struct ic_history_metadata_s {
@@ -836,6 +933,15 @@ typedef void(ic_completer_fun_t)(ic_completion_env_t* cenv, const char* prefix);
 void ic_set_default_completer(ic_completer_fun_t* completer, void* arg);
 
 /// In a completion callback (usually from ic_complete_word()), use this
+/// function to add a completion. (the completion string is copied by isocline
+/// and do not need to be preserved or allocated).
+///
+/// Returns `true` if the callback should continue trying to find more possible
+/// completions. If `false` is returned, the callback should try to return and
+/// not add more completions (for improved latency).
+bool ic_add_completion(ic_completion_env_t* cenv, const char* completion);
+
+/// In a completion callback (usually from ic_complete_word()), use this
 /// function to add a completion. The `display` is used to display the
 /// completion in the completion menu, and `help` is displayed for hints for
 /// example. Both can be `NULL` for the default. (all are copied by isocline and
@@ -846,6 +952,16 @@ void ic_set_default_completer(ic_completer_fun_t* completer, void* arg);
 /// not add more completions (for improved latency).
 bool ic_add_completion_ex(ic_completion_env_t* cenv, const char* completion, const char* display,
                           const char* help);
+
+/// In a completion callback (usually from ic_complete_word()), use this
+/// function to add completions. The `completions` array should be terminated
+/// with a NULL element, and all elements are added as completions if they start
+/// with `prefix`.
+///
+/// Returns `true` if the callback should continue trying to find more possible
+/// completions. If `false` is returned, the callback should try to return and
+/// not add more completions (for improved latency).
+bool ic_add_completions(ic_completion_env_t* cenv, const char* prefix, const char** completions);
 
 /// Complete a filename.
 /// Complete a filename given a semi-colon separated list of root directories
@@ -875,20 +991,22 @@ typedef bool(ic_is_char_class_fun_t)(const char* s, long len);
 /// current _word_. Almost all user provided completers should use this
 /// function. If `is_word_char` is NULL, the default `&ic_char_is_nonseparator`
 /// is used. The `prefix` passed to `fun` is modified to only contain the
-/// current word, and any results from `ic_add_completion_ex` are automatically
+/// current word, and any results from `ic_add_completion` are automatically
 /// adjusted to replace that part. For example, on the input "hello w", a the
 /// user `fun` only gets `w` and can just complete with "world" resulting in
 /// "hello world" without needing to consider `delete_before` etc.
-/// @see ic_complete_qword_ex() for completing quoted and escaped tokens.
+/// @see ic_complete_qword() for completing quoted and escaped tokens.
 void ic_complete_word(ic_completion_env_t* cenv, const char* prefix, ic_completer_fun_t* fun,
                       ic_is_char_class_fun_t* is_word_char);
 
 /// Complete a quoted _word_.
 /// Calls the user provided function `fun` to complete while taking
-/// care of quotes and escape characters. The `prefix` passed to `fun` is
-/// unquoted and unescaped, and any results from `ic_add_completion_ex` are
-/// quoted and escaped again. For example, if `fun` completes `hel` or
-/// `hello w` to `hello world`, the input completes as:
+/// care of quotes and escape characters. Almost all user provided completers
+/// should use this function. The `prefix` passed to `fun` is modified to be
+/// unquoted and unescaped, and any results from `ic_add_completion` are
+/// automatically quoted and escaped again. For example, completing `hello
+/// world`, the `fun` always just completes `hel` or `hello w` to `hello world`,
+/// but depending on user input, it will complete as:
 /// ```
 /// hel        -->  hello\ world
 /// hello\ w   -->  hello\ world
@@ -896,11 +1014,22 @@ void ic_complete_word(ic_completion_env_t* cenv, const char* prefix, ic_complete
 /// "hel       -->  "hello world"
 /// "hello w   -->  "hello world"
 /// ```
-/// The `is_word_char` is a set of characters that are part of a "word". Use
-/// NULL for the default (`&ic_char_is_nonseparator`). The `escape_char` is the
-/// escaping character, usually `\` but use 0 to not have escape characters.
-/// The `quote_chars` define the quotes, use NULL for the default `"\'\""`
-/// quotes.
+/// with proper quotes and escapes.
+/// If `is_word_char` is NULL, the default `&ic_char_is_nonseparator` is used.
+/// @see ic_complete_quoted_word() to customize the word boundary, quotes etc.
+void ic_complete_qword(ic_completion_env_t* cenv, const char* prefix, ic_completer_fun_t* fun,
+                       ic_is_char_class_fun_t* is_word_char);
+
+/// Complete a _word_.
+/// Calls the user provided function `fun` to complete while taking
+/// care of quotes and escape characters. Almost all user provided completers
+/// should use this function. The `is_word_char` is a set of characters that are
+/// part of a "word". Use NULL for the default (`&ic_char_is_nonseparator`). The
+/// `escape_char` is the escaping character, usually `\` but use 0 to not have
+/// escape characters. The `quote_chars` define the quotes, use NULL for the
+/// default `"\'\""` quotes.
+/// @see ic_complete_word() which uses the default values for `non_word_chars`,
+/// `quote_chars` and `\` for escape characters.
 void ic_complete_qword_ex(ic_completion_env_t* cenv, const char* prefix, ic_completer_fun_t fun,
                           ic_is_char_class_fun_t* is_word_char, char escape_char,
                           const char* quote_chars);
@@ -934,6 +1063,18 @@ bool ic_highlight_is_visible(const ic_highlight_env_t* henv, long start, long en
 /// Exclude one character from automatic brace matching.
 void ic_highlight_brace_skip(ic_highlight_env_t* henv, long pos);
 
+/// Experimental: Convenience callback for a function that highlights `s` using
+/// bbcode's. The returned string should be allocated and is free'd by the
+/// caller.
+typedef char*(ic_highlight_format_fun_t)(const char* s, void* arg);
+
+/// Experimental: Convenience function for highlighting with bbcodes.
+/// Can be called in a `ic_highlight_fun_t` callback to colorize the `input`
+/// using the the provided `formatted` input that is the styled `input` with
+/// bbcodes. The content of `formatted` without bbcode tags should match `input`
+/// exactly.
+void ic_highlight_formatted(ic_highlight_env_t* henv, const char* s, const char* fmt);
+
 /// \}
 
 //--------------------------------------------------------------
@@ -946,7 +1087,7 @@ void ic_highlight_brace_skip(ic_highlight_env_t* henv, long pos);
 /// Read input from the user using rich editing abilities,
 /// using a particular completion function and highlighter for this call only.
 /// both can be NULL in which case the defaults are used.
-/// @see ic_readline_with_status(), ic_set_prompt_marker(), ic_set_default_completer(),
+/// @see ic_readline(), ic_set_prompt_marker(), ic_set_default_completer(),
 /// ic_set_default_highlighter().
 char* ic_readline_ex(const char* prompt_text, ic_completer_fun_t* completer, void* completer_arg,
                      ic_highlight_fun_t* highlighter, void* highlighter_arg);
@@ -966,6 +1107,12 @@ char* ic_readline_ex(const char* prompt_text, ic_completer_fun_t* completer, voi
 /// `prompt_marker`.
 void ic_set_prompt_marker(const char* prompt_marker, const char* cprompt_marker);
 
+/// Get the current prompt marker.
+const char* ic_get_prompt_marker(void);
+
+/// Get the current continuation prompt marker.
+const char* ic_get_continuation_prompt_marker(void);
+
 /// Set or clear the marker used when preserving partial pre-prompt output.
 /// Pass NULL to restore the built-in default marker.
 void ic_set_prompt_eol_mark(const char* eol_mark);
@@ -974,9 +1121,15 @@ void ic_set_prompt_eol_mark(const char* eol_mark);
 /// Pass NULL to restore the default ("history search: ").
 void ic_set_history_search_prompt(const char* prompt_text);
 
+/// Get the current history search prompt.
+const char* ic_get_history_search_prompt(void);
+
 /// Set the prompt shown while searching the command palette.
 /// Pass NULL to restore the default ("command palette: ").
 void ic_set_command_palette_prompt(const char* prompt_text);
+
+/// Get the current command palette prompt.
+const char* ic_get_command_palette_prompt(void);
 
 /// Disable or enable multi-line input (enabled by default).
 /// Returns the previous setting.
@@ -1014,6 +1167,11 @@ bool ic_enable_history_fuzzy_case_sensitive(bool enable);
 
 /// Report whether the fuzzy history search menu currently matches case-sensitively.
 bool ic_history_fuzzy_search_is_case_sensitive(void);
+
+/// Expand the selected history command if it exceeds one row (default: false).
+/// Return the previous setting.
+bool ic_enable_history_preview(bool enable);
+bool ic_history_preview_is_enabled(void);
 
 /// Set the preview limit in terminal rows. Use 0 to disable the preview.
 /// Use SIZE_MAX to let the available terminal space set the limit.
@@ -1087,6 +1245,13 @@ typedef enum ic_history_search_sort_e {
     IC_HISTORY_SEARCH_SORT_METADATA_DESC = 4,
 } ic_history_search_sort_t;
 
+/// Configure the default fuzzy history search sort.
+/// For metadata modes, `metadata_key` names any built-in or custom metadata key.
+/// Missing metadata values sort after present values. Metadata values sort
+/// numerically when both values are valid integers, otherwise lexicographically.
+/// Returns false if the mode or metadata key is invalid.
+bool ic_set_history_search_sort(ic_history_search_sort_t sort, const char* metadata_key);
+
 /// Return the current default fuzzy history search sort.
 /// If `metadata_key` is not NULL, it receives the configured metadata key for
 /// metadata modes, or NULL for non-metadata modes. The returned key is owned by
@@ -1103,6 +1268,8 @@ bool ic_auto_tab_is_enabled(void);
 /// Show the selected completion in the input buffer when enabled (default: false).
 /// Return the previous setting.
 bool ic_enable_completion_preview(bool enable);
+/// Return the current setting without changing it.
+bool ic_completion_preview_is_enabled(void);
 
 /// Set the preview limit in terminal rows. Use 0 to disable the preview.
 /// Use SIZE_MAX to let the available terminal space set the limit.
@@ -1297,11 +1464,18 @@ bool ic_set_line_wrap_marker(const char* marker);
 const char* ic_get_line_wrap_marker(void);
 
 /// Enable or disable visualization of plain space characters inside the buffer (disabled by
-/// default). When enabled, every space is rendered using the whitespace marker (a middle dot by
-/// default). Returns the previous state.
+/// default). When enabled, every space is rendered using the whitespace marker returned by
+/// `ic_get_whitespace_marker()`. Returns the previous state.
 bool ic_enable_visible_whitespace(bool enable);
 /// Return the current setting without changing it.
 bool ic_visible_whitespace_is_enabled(void);
+
+/// Set the marker string used when visualizing spaces. The string is copied so the caller retains
+/// ownership. Passing NULL or an empty string restores the default middle-dot marker.
+void ic_set_whitespace_marker(const char* marker);
+
+/// Get the marker string currently used for visible whitespace (defaults to a middle dot).
+const char* ic_get_whitespace_marker(void);
 
 /// Show or hide the key controls in menus. Menus show controls by default.
 /// The help binding toggles the controls while a menu is open.
@@ -1310,6 +1484,11 @@ bool ic_enable_menu_controls(bool enable);
 /// Return the current menu controls setting.
 bool ic_menu_controls_are_enabled(void);
 
+/// Alias for `ic_enable_menu_controls()`.
+bool ic_enable_inline_help(bool enable);
+/// Alias for `ic_menu_controls_are_enabled()`.
+bool ic_inline_help_is_enabled(void);
+
 /// Enable or disable cursor-tracking for the inline right prompt (RPS1).
 /// When enabled, the right-aligned prompt is re-rendered on the same terminal row as the cursor
 /// instead of remaining pinned to the first editable row. Returns the previous setting.
@@ -1317,6 +1496,12 @@ bool ic_enable_inline_right_prompt_cursor_follow(bool enable);
 
 /// Returns whether the right-aligned prompt follows the cursor height.
 bool ic_inline_right_prompt_follows_cursor(void);
+
+/// Legacy compatibility helper for older callers.
+/// `true` enables per-prompt mouse capture defaults (equivalent to SIMPLE mode startup behavior);
+/// `false` disables startup capture while preserving the current mode.
+/// Returns the previous startup-default setting.
+bool ic_enable_mouse_clicking(bool enable);
 
 /// Enable or disable the status-line indicator that says mouse clicking is enabled.
 /// Disabling this hides the indicator text but does not disable mouse clicking support itself.
@@ -1378,11 +1563,35 @@ void ic_set_prompt_refresh(long interval_ms, ic_prompt_refresh_fun_t* callback, 
 /// (`ic_set_highlighter`) Returns the previous setting.
 bool ic_enable_highlight(bool enable);
 
+/// Set millisecond delay for reading escape sequences in order to distinguish
+/// a lone ESC from the start of a escape sequence. The defaults are 100ms and
+/// 10ms, but it may be increased if working with very slow terminals.
+void ic_set_tty_esc_delay(long initial_delay_ms, long followup_delay_ms);
+
+/// Enable highlighting of matching braces (and error highlight unmatched
+/// braces).`
+bool ic_enable_brace_matching(bool enable);
+
+/// Set matching brace pairs.
+/// Pass \a NULL for the default `"()[]{}"`.
+void ic_set_matching_braces(const char* brace_pairs);
+
+/// Enable automatic brace insertion (enabled by default).
+bool ic_enable_brace_insertion(bool enable);
+
+/// Set matching brace pairs for automatic insertion.
+/// Pass \a NULL for the default `()[]{}\"\"''`
+void ic_set_insertion_braces(const char* brace_pairs);
+
 /// Register or update a fish-style abbreviation.
 /// Abbreviations expand when the trigger is followed by a space, newline, or when
 /// submitting the line. The trigger must not contain whitespace.
 /// Returns `true` on success.
 bool ic_add_abbreviation(const char* trigger, const char* expansion);
+
+/// Remove a previously registered abbreviation.
+/// Returns `true` if the abbreviation existed and was removed.
+bool ic_remove_abbreviation(const char* trigger);
 
 /// Remove all registered abbreviations.
 void ic_clear_abbreviations(void);
@@ -1445,6 +1654,12 @@ bool ic_execute_key_action(ic_key_action_t action);
 /// @returns `true` if parsing was successful, `false` otherwise.
 bool ic_parse_key_spec(const char* spec, ic_keycode_t* out_key);
 
+/// Bind a key to an action using string names.
+/// @param key_spec The key specification string (e.g., "ctrl-c").
+/// @param action_name The name of the action to bind.
+/// @returns `true` if the binding was successful, `false` otherwise.
+bool ic_bind_key_named(const char* key_spec, const char* action_name);
+
 /// Format a keycode into a human-readable specification string.
 /// @param key The keycode to format.
 /// @param buffer Buffer to receive the formatted string.
@@ -1502,6 +1717,11 @@ bool ic_set_command_palette_entries(const ic_command_palette_entry_t* entries, s
 /// Clear all registered custom command palette entries.
 void ic_clear_command_palette_entries(void);
 
+/// List currently registered custom command palette entries.
+/// If `buffer` is NULL or `capacity` is 0, returns the number of entries.
+/// Otherwise writes up to `capacity` entries and returns the number written.
+size_t ic_list_command_palette_entries(ic_command_palette_entry_t* buffer, size_t capacity);
+
 /// Set the callback that executes custom command palette entries.
 /// Pass NULL to disable custom entry execution.
 void ic_set_command_palette_entry_handler(ic_command_palette_entry_handler_t* handler, void* arg);
@@ -1520,6 +1740,9 @@ void ic_set_command_palette_entry_handler(ic_command_palette_entry_handler_t* ha
 /// as transformers like `ic_complete_word` may modify the prefix (for example,
 /// unescape it).
 const char* ic_completion_input(ic_completion_env_t* cenv, long* cursor);
+
+/// Get the completion argument passed to `ic_set_completer`.
+void* ic_completion_arg(const ic_completion_env_t* cenv);
 
 /// Is this an automatic suggestion (inline hint or passive completion menu)?
 /// Completers should avoid expensive work such as launching processes when this returns true.
@@ -1544,7 +1767,7 @@ bool ic_has_completions(const ic_completion_env_t* cenv);
 bool ic_stop_completing(const ic_completion_env_t* cenv);
 
 /// Primitive completion, cannot be used with most transformers (like
-/// `ic_complete_word` and `ic_complete_qword_ex`). When completed, `delete_before`
+/// `ic_complete_word` and `ic_complete_qword`). When completed, `delete_before`
 /// _bytes_ are deleted before the cursor position, `delete_after` _bytes_ are
 /// deleted after the cursor, and finally `completion` is inserted. The
 /// `display` is used to display the completion in the completion menu, and
@@ -1580,6 +1803,11 @@ bool ic_add_completion_prim_with_source(ic_completion_env_t* cenv, const char* c
 /// Convenience functions for character classes, highlighting and completion.
 /// \{
 
+/// Convenience: return the position of a previous code point in a UTF-8 string
+/// `s` from postion `pos`. Returns `-1` if `pos <= 0` or `pos > strlen(s)` (or
+/// other errors).
+long ic_prev_char(const char* s, long pos);
+
 /// Convenience: return the position of the next code point in a UTF-8 string
 /// `s` from postion `pos`. Returns `-1` if `pos < 0` or `pos >= strlen(s)` (or
 /// other errors).
@@ -1595,6 +1823,9 @@ bool ic_istarts_with(const char* s, const char* prefix);
 /// Convenience: character class for whitespace `[ \t\r\n]`.
 bool ic_char_is_white(const char* s, long len);
 
+/// Convenience: character class for non-whitespace `[^ \t\r\n]`.
+bool ic_char_is_nonwhite(const char* s, long len);
+
 /// Convenience: character class for separators.
 /// (``[ \t\r\n,.;:/\\(){}\[\]]``.)
 /// This is used for word boundaries in isocline.
@@ -1602,6 +1833,16 @@ bool ic_char_is_separator(const char* s, long len);
 
 /// Convenience: character class for non-separators.
 bool ic_char_is_nonseparator(const char* s, long len);
+
+/// Convenience: character class for letters (`[A-Za-z]` and any unicode >
+/// 0x80).
+bool ic_char_is_letter(const char* s, long len);
+
+/// Convenience: character class for digits (`[0-9]`).
+bool ic_char_is_digit(const char* s, long len);
+
+/// Convenience: character class for hexadecimal digits (`[A-Fa-f0-9]`).
+bool ic_char_is_hexdigit(const char* s, long len);
 
 /// Convenience: character class for identifier letters (`[A-Za-z0-9_-]` and any
 /// unicode > 0x80).
@@ -1611,15 +1852,39 @@ bool ic_char_is_idletter(const char* s, long len);
 /// \t\r\n`@$><=;|&\{\}\(\)\[\]]").
 bool ic_char_is_filename_letter(const char* s, long len);
 
+/// Return the token length in bytes. Return a nonpositive value if no token starts at pos.
+long ic_is_token(const char* s, long pos, ic_is_char_class_fun_t* is_token_char);
+
+/// Convenience: Does this match the specified token?
+/// Ensures not to match prefixes or suffixes, and returns the length of the
+/// match (in bytes). E.g.
+/// `ic_match_token("function",0,&ic_char_is_letter,"fun")` returns 0. while
+/// `ic_match_token("fun x",0,&ic_char_is_letter,"fun"})` returns 3.
+long ic_match_token(const char* s, long pos, ic_is_char_class_fun_t* is_token_char,
+                    const char* token);
+
+/// Convenience: Do any of the specified tokens match?
+/// Ensures not to match prefixes or suffixes, and returns the length of the
+/// match (in bytes). E.g.
+/// `ic_match_any_token("function",0,&ic_char_is_letter,{"fun","func",NULL})`
+/// returns 0. while `ic_match_any_token("func
+/// x",0,&ic_char_is_letter,{"fun","func",NULL})` returns 4.
+long ic_match_any_token(const char* s, long pos, ic_is_char_class_fun_t* is_token_char,
+                        const char** tokens);
+
 /// \}
 
 //--------------------------------------------------------------
 /// \defgroup term Terminal
 ///
-/// Experimental: Low level terminal output.
-/// Ensures basic ANSI SGR escape sequences are processed
-/// in a portable way (e.g. on Windows)
+/// Low-level terminal output with ANSI styles.
 /// \{
+
+/// Start terminal output before you call the terminal write functions.
+void ic_term_init(void);
+
+/// End the output session that `ic_term_init()` started.
+void ic_term_done(void);
 
 /// Flush the terminal output.
 /// (happens automatically on newline characters ('\n') as well).
@@ -1644,11 +1909,58 @@ void ic_mark_command_finished(int exit_status);
 /// Write a string to the console (and process CSI escape sequences).
 void ic_term_write(const char* s);
 
+/// Write a string to the console and end with a newline
+/// (and process CSI escape sequences).
+void ic_term_writeln(const char* s);
+
 /// Print prompt to the console with the proper styling.
 /// @param prompt_text   The prompt text, can be NULL for the default ("").
 /// @param continuation_line   If true, uses the continuation prompt marker
 /// instead of the primary one.
 void ic_print_prompt(const char* prompt_text, bool continuation_line);
+
+/// Write a formatted string to the console.
+/// (and process CSI escape sequences)
+void ic_term_writef(const char* fmt, ...);
+
+/// Write a formatted string to the console.
+void ic_term_vwritef(const char* fmt, va_list args);
+
+/// Set text attributes from a style.
+void ic_term_style(const char* style);
+
+/// Set text attribute to bold.
+void ic_term_bold(bool enable);
+
+/// Set text attribute to underline.
+void ic_term_underline(bool enable);
+
+/// Set text attribute to italic.
+void ic_term_italic(bool enable);
+
+/// Set text attribute to reverse video.
+void ic_term_reverse(bool enable);
+
+/// Set text attribute to ansi color palette index between 0 and 255 (or 256 for
+/// the ANSI "default" color). (auto matched to smaller palette if not
+/// supported)
+void ic_term_color_ansi(bool foreground, int color);
+
+/// Set text attribute to 24-bit RGB color (between `0x000000` and `0xFFFFFF`).
+/// (auto matched to smaller palette if not supported)
+void ic_term_color_rgb(bool foreground, uint32_t color);
+
+/// Set underline color using an ANSI palette index between 0 and 255
+/// (or 256 for the ANSI "default" color). (auto matched to smaller palette if
+/// not supported)
+void ic_term_underline_color_ansi(int color);
+
+/// Set underline color using a 24-bit RGB color (between `0x000000` and
+/// `0xFFFFFF`). (auto matched to smaller palette if not supported)
+void ic_term_underline_color_rgb(uint32_t color);
+
+/// Reset the text attributes.
+void ic_term_reset(void);
 
 /// Get the palette used by the terminal:
 /// This is usually initialized from the COLORTERM environment variable. The
@@ -1669,6 +1981,18 @@ void ic_term_mark_line_visible(bool visible);
 /// \}
 
 //--------------------------------------------------------------
+/// \defgroup async ASync
+/// Async support
+/// \{
+
+/// Interrupt the line editor from another thread, as if the user pressed Ctrl+C.
+/// Returns false if the terminal is unavailable or the event queue is full.
+/// Do not call this function from a signal handler.
+bool ic_async_stop(void);
+
+/// \}
+
+//--------------------------------------------------------------
 /// \defgroup alloc Custom Allocation
 /// Register allocation functions for custom allocators
 /// \{
@@ -1677,9 +2001,15 @@ typedef void*(ic_malloc_fun_t)(size_t size);
 typedef void*(ic_realloc_fun_t)(void* p, size_t newsize);
 typedef void(ic_free_fun_t)(void* p);
 
-/// Free a potentially custom alloc'd pointer (in particular, the input
-/// returned from `ic_readline_with_status`)
+/// Free a potentially custom alloc'd pointer (in particular, the result
+/// returned from `ic_readline`)
 void ic_free(void* p);
+
+/// Allocate using the current memory allocator.
+void* ic_malloc(size_t sz);
+
+/// Duplicate a string using the current memory allocator.
+const char* ic_strdup(const char* s);
 
 /// Escape text for literal display in bbcode markup.
 /// Put a backslash before each `[` and `\`. Replace C0 and DEL bytes with spaces.
@@ -1810,6 +2140,7 @@ static inline ssize_t to_ssize_t(size_t sz) {
 ic_private void ic_memmove(void* dest, const void* src, ssize_t n);
 ic_private void ic_memcpy(void* dest, const void* src, ssize_t n);
 
+ic_private bool ic_strcpy(char* dest, ssize_t dest_size /* including 0 */, const char* src);
 ic_private ssize_t ic_strlen(const char* s);
 ic_private bool ic_strncpy(char* dest, ssize_t dest_size /* including 0 */, const char* src,
                            ssize_t n);
@@ -1950,6 +2281,7 @@ ic_private char* mem_strndup(alloc_t* mem, const char* s, ssize_t n);
 #define IC_INTERNAL_ENV_H
 
 ic_private alloc_t ic_default_allocator(void);
+ic_private void ic_env_set_string(ic_env_t* env, char** field, const char* value);
 
 // Shared helper used by the environment initializer and public setters
 // to update the prompt and continuation prompt markers consistently.
@@ -2290,6 +2622,7 @@ ic_private void attrbuf_delete_at(attrbuf_t* ab, ssize_t pos, ssize_t count);
 
 #ifndef IC_TERM_H
 #define IC_TERM_H
+#include <stdarg.h>
 #ifdef __cplusplus
 #include <cstdint>
 #else
@@ -2383,7 +2716,7 @@ ic_private bool tty_discard_pushback(tty_t* tty);
 ic_private void tty_clear_typeahead_replay(tty_t* tty);
 ic_private ssize_t tty_typeahead_replay_count(const tty_t* tty);
 
-ic_private void tty_code_pushback(tty_t* tty, code_t c);
+ic_private bool tty_code_pushback(tty_t* tty, code_t c);
 ic_private bool code_is_ascii_char(code_t c, char* chr);
 ic_private bool code_is_unicode(code_t c, unicode_t* uchr);
 ic_private bool code_is_virt_key(code_t c);
@@ -2588,6 +2921,7 @@ ic_private void term_underline_color(term_t* term, ic_color_t color);
 
 ic_private attr_t term_get_attr(const term_t* term);
 ic_private void term_set_attr(term_t* term, attr_t attr);
+ic_private void term_vwritef(term_t* term, const char* fmt, va_list args);
 ic_private void term_write_formatted(term_t* term, const char* s, const attr_t* attrs);
 ic_private void term_write_formatted_n(term_t* term, const char* s, const attr_t* attrs, ssize_t n);
 
@@ -4225,6 +4559,20 @@ ic_private void ic_memcpy(void* dest, const void* src, ssize_t n) {
     memcpy(dest, src, to_size_t(n));
 }
 
+ic_private bool ic_strcpy(char* dest, ssize_t dest_size /* including 0 */, const char* src) {
+    assert(dest != NULL && src != NULL);
+    if (dest == NULL || src == NULL || dest_size <= 0) {
+        return false;
+    }
+    ssize_t slen = ic_strlen(src);
+    if (slen >= dest_size) {
+        return false;
+    }
+    memcpy(dest, src, to_size_t(slen + 1));
+    assert(dest[slen] == 0);
+    return true;
+}
+
 ic_private bool ic_strncpy(char* dest, ssize_t dest_size /* including 0 */, const char* src,
                            ssize_t n) {
     assert(dest != NULL && n < dest_size);
@@ -4780,7 +5128,8 @@ typedef struct history_snapshot_s {
 
 ic_private history_t* history_new(alloc_t* mem);
 ic_private void history_free(history_t* h);
-ic_private void history_clear(history_t* h);
+ic_private bool history_clear(history_t* h);
+ic_private bool history_clear_file(alloc_t* mem, const char* fname);
 ic_private bool history_enable_duplicates(history_t* h, bool enable);
 ic_private bool history_set_fuzzy_case_sensitive(history_t* h, bool enable);
 ic_private bool history_is_fuzzy_case_sensitive(const history_t* h);
@@ -4797,6 +5146,7 @@ ic_private bool history_visit_entries(history_t* h, ic_history_visit_fun_t* visi
 ic_private const char* history_get_filename(const history_t* h);
 
 ic_private void history_load_from(history_t* h, const char* fname, long max_entries);
+ic_private void history_load_file(history_t* h, const char* fname, long max_entries, bool shared);
 ic_private void history_set_file_limit(history_t* h, long max_records);
 ic_private void history_apply_file_limit(history_t* h);
 ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count);
@@ -4827,6 +5177,10 @@ typedef struct history_match_s {
     ssize_t match_len;  // length of match
 } history_match_t;
 
+ic_private bool history_search(const history_t* h, ssize_t from, const char* search, bool backward,
+                               ssize_t* hidx, ssize_t* hpos);
+ic_private bool history_search_prefix(const history_t* h, ssize_t from, const char* prefix,
+                                      bool backward, ssize_t* hidx);
 ic_private bool history_snapshot_fuzzy_search(const history_t* h, const history_snapshot_t* snap,
                                               const char* query, history_match_t* matches,
                                               ssize_t max_matches, ssize_t* match_count,
@@ -4883,7 +5237,8 @@ struct ic_env_s {
     ic_check_for_continuation_or_return_fun_t*
         continuation_check_callback;  // callback that decides whether to submit or continue
     void* continuation_check_arg;     // user state for the continuation callback
-    bool (*typeahead_capture_allowed_callback)(void* arg);  // callback that gates typeahead capture
+    ic_typeahead_capture_allowed_fun_t*
+        typeahead_capture_allowed_callback;  // callback that gates typeahead capture
     void* typeahead_capture_allowed_arg;     // user state for the typeahead gate callback
     ic_status_hint_mode_t status_hint_mode;  // rendering behavior for default hints
     ic_mouse_clicking_mode_t
@@ -5080,6 +5435,11 @@ static bool qword_add_completion_ex(ic_env_t* env, void* closure, const char* re
     return (*wenv->prev_complete)(env, wenv->prev_env, sbuf_string(wenv->sbuf), display, help,
                                   wenv->delete_before_adjust + delete_before,
                                   delete_after_adjust + delete_after);
+}
+
+ic_public void ic_complete_qword(ic_completion_env_t* cenv, const char* prefix,
+                                 ic_completer_fun_t* fun, ic_is_char_class_fun_t* is_word_char) {
+    ic_complete_qword_ex(cenv, prefix, fun, is_word_char, '\\', NULL);
 }
 
 ic_public void ic_complete_qword_ex(ic_completion_env_t* cenv, const char* prefix,
@@ -5945,6 +6305,10 @@ ic_public const char* ic_completion_input(ic_completion_env_t* cenv, long* curso
     return cenv->input;
 }
 
+ic_public void* ic_completion_arg(const ic_completion_env_t* cenv) {
+    return (cenv == NULL ? NULL : cenv->env->completions->completer_arg);
+}
+
 ic_public bool ic_completion_is_hint(const ic_completion_env_t* cenv) {
     return cenv != NULL && cenv->is_hint;
 }
@@ -6172,6 +6536,20 @@ ic_private ssize_t completions_apply_longest_prefix(completions_t* cms, stringbu
     }
 
     return newpos;
+}
+
+ic_public bool ic_add_completions(ic_completion_env_t* cenv, const char* prefix,
+                                  const char** completions) {
+    for (const char** pc = completions; *pc != NULL; pc++) {
+        if (ic_istarts_with(*pc, prefix) && (!ic_add_completion_ex(cenv, *pc, NULL, NULL))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+ic_public bool ic_add_completion(ic_completion_env_t* cenv, const char* replacement) {
+    return ic_add_completion_ex(cenv, replacement, NULL, NULL);
 }
 
 ic_public bool ic_add_completion_ex(ic_completion_env_t* cenv, const char* replacement,
@@ -6425,11 +6803,22 @@ typedef uint32_t unicode_codepoint_t;
 // Core UTF-8 encoding/decoding functions
 bool unicode_decode_utf8(const uint8_t* data, ssize_t length, unicode_codepoint_t* codepoint,
                          ssize_t* bytes_read);
+int unicode_encode_utf8(unicode_codepoint_t codepoint, uint8_t out[4]);
 bool unicode_is_valid_codepoint(unicode_codepoint_t codepoint);
 
 // Character width and properties
 int unicode_codepoint_width(unicode_codepoint_t codepoint);
 bool unicode_is_control_codepoint(unicode_codepoint_t codepoint);
+
+// Display width calculation
+// Calculates the display width of a UTF-8 string with ANSI escape sequences
+// If count_ansi_chars is not NULL, it will be set to the number of ANSI escape characters
+// If count_visible_chars is not NULL, it will be set to the number of visible characters
+size_t unicode_calculate_display_width(const char* str, size_t str_len, size_t* count_ansi_chars,
+                                       size_t* count_visible_chars);
+
+// Calculates the display width of a UTF-8 string without ANSI escape sequences
+size_t unicode_calculate_utf8_width(const char* str, size_t str_len);
 
 #ifdef __cplusplus
 }
@@ -18839,6 +19228,10 @@ ic_public bool ic_current_loop_advance_with_prompt(const char* new_buffer,
     return true;
 }
 
+ic_public bool ic_current_loop_advance(const char* new_buffer) {
+    return ic_current_loop_advance_with_prompt(new_buffer, NULL, NULL);
+}
+
 ic_public bool ic_show_menu(const char* prompt_text, const ic_menu_item_t* items, size_t count,
                             size_t* selected_index) {
     return ic_show_menu_ex(prompt_text, items, count, selected_index, NULL);
@@ -19052,6 +19445,29 @@ typedef struct brace_s {
     bool at_cursor;
     ssize_t pos;
 } brace_t;
+
+ic_public void ic_highlight_formatted(ic_highlight_env_t* henv, const char* s, const char* fmt) {
+    if (s == NULL || s[0] == 0 || fmt == NULL) {
+        return;
+    }
+    attrbuf_t* attrs = attrbuf_new(henv->mem);
+    stringbuf_t* out = sbuf_new(henv->mem);
+    if (attrs != NULL && out != NULL) {
+        bbcode_append(henv->bbcode, fmt, out, attrs);
+        const ssize_t len = ic_strlen(s);
+        if (sbuf_len(out) != len) {
+            debug_msg(
+                "highlight: formatted string content differs from the original "
+                "input:\n  original: %s\n  formatted: %s\n",
+                s, fmt);
+        }
+        for (ssize_t i = 0; i < len; i++) {
+            attrbuf_update_at(henv->attrs, i, 1, attrbuf_attr_at(attrs, i));
+        }
+    }
+    sbuf_free(out);
+    attrbuf_free(attrs);
+}
 
 ic_private void highlight_match_braces(const char* s, attrbuf_t* attrs, ssize_t cursor_pos,
                                        const char* braces, attr_t match_attr, attr_t error_attr) {
@@ -19267,6 +19683,7 @@ struct history_store_s {
     bool missing_newline;
     size_t mutations_since_compact;
     size_t loaded_bytes;
+    size_t data_start;    // End of the empty prefix in a shared file.
     size_t window_start;  // File offset of the part that was loaded.
     history_range_t* omitted;
     ssize_t omitted_count;
@@ -19279,6 +19696,7 @@ struct history_store_s {
 
 struct history_s {
     const char* fname;
+    bool shared;  // Another program can hold an append descriptor across transactions.
     alloc_t* mem;
     bool allow_duplicates;
     bool auto_add;
@@ -19990,6 +20408,7 @@ static bool history_store_clone(history_t* h, const history_store_t* src,
     dst->needs_rewrite = src->needs_rewrite;
     dst->missing_newline = src->missing_newline;
     dst->loaded_bytes = src->loaded_bytes;
+    dst->data_start = src->data_start;
     dst->window_start = src->window_start;
     dst->window_records = src->window_records;
     dst->removed_records = src->removed_records;
@@ -20550,21 +20969,6 @@ static bool history_remove_at_unlocked(history_t* h, ssize_t n, ssize_t count) {
     return ok;
 }
 
-static void history_clear_unlocked(history_t* h) {
-    if (h->fname == NULL || history_is_disabled(h)) {
-        return;
-    }
-    history_store_t* empty = history_store_new(h->mem);
-    if (empty == NULL) {
-        return;
-    }
-    empty->replace_file = true;
-    (void)history_write_store(h, empty, -1, false);
-    history_store_release(h->disk_store);
-    h->disk_store = NULL;
-    history_store_release(empty);
-}
-
 /* Begin edit/history_search.c */
 /*
   history_search.c
@@ -20598,6 +21002,136 @@ static void history_clear_unlocked(history_t* h) {
 
 /* Prefix, substring, and fuzzy history search with metadata filters.
    This file is included in history.c. */
+
+ic_private bool history_search(const history_t* h, ssize_t from, const char* search, bool backward,
+                               ssize_t* hidx, ssize_t* hpos) {
+    if (h == NULL || search == NULL || history_is_disabled(h)) {
+        return false;
+    }
+    history_snapshot_t snap = {0};
+    history_t* mutable_h = (history_t*)h;
+    if (!history_snapshot_load(mutable_h, &snap, true)) {
+        return false;
+    }
+
+    const char* p = NULL;
+    ssize_t found = -1;
+    const ssize_t total = history_snapshot_count(&snap);
+
+    if (backward) {
+        for (ssize_t i = from; i < total; i++) {
+            const history_entry_t* entry = history_snapshot_get(&snap, i);
+            const char* cmd = entry != NULL ? entry->command : NULL;
+            if (cmd == NULL) {
+                continue;
+            }
+            p = strstr(cmd, search);
+            if (p != NULL) {
+                found = i;
+                break;
+            }
+        }
+    } else {
+        for (ssize_t i = from; i >= 0; i--) {
+            if (i >= total) {
+                continue;
+            }
+            const history_entry_t* entry = history_snapshot_get(&snap, i);
+            const char* cmd = entry != NULL ? entry->command : NULL;
+            if (cmd == NULL) {
+                continue;
+            }
+            p = strstr(cmd, search);
+            if (p != NULL) {
+                found = i;
+                break;
+            }
+        }
+    }
+
+    if (found >= 0 && p != NULL) {
+        const history_entry_t* entry = history_snapshot_get(&snap, found);
+        if (hidx != NULL) {
+            *hidx = found;
+        }
+        if (hpos != NULL && entry != NULL && entry->command != NULL) {
+            *hpos = (ssize_t)(p - entry->command);
+        }
+        history_snapshot_free(mutable_h, &snap);
+        return true;
+    }
+
+    history_snapshot_free(mutable_h, &snap);
+    return false;
+}
+
+ic_private bool history_search_prefix(const history_t* h, ssize_t from, const char* prefix,
+                                      bool backward, ssize_t* hidx) {
+    if (prefix == NULL || h == NULL || history_is_disabled(h)) {
+        return false;
+    }
+
+    history_snapshot_t snap = {0};
+    history_t* mutable_h = (history_t*)h;
+    if (!history_snapshot_load(mutable_h, &snap, true)) {
+        return false;
+    }
+
+    const ssize_t total = history_snapshot_count(&snap);
+    const size_t prefix_len = strlen(prefix);
+    if (prefix_len == 0) {
+        bool result = false;
+        if (backward) {
+            if (from < total) {
+                if (hidx != NULL) {
+                    *hidx = from;
+                }
+                result = true;
+            }
+        } else {
+            if (from >= 0) {
+                if (hidx != NULL) {
+                    *hidx = from;
+                }
+                result = true;
+            }
+        }
+        history_snapshot_free(mutable_h, &snap);
+        return result;
+    }
+
+    if (backward) {
+        for (ssize_t i = from; i < total; i++) {
+            const history_entry_t* e = history_snapshot_get(&snap, i);
+            const char* entry = e != NULL ? e->command : NULL;
+            if (entry != NULL && strncmp(entry, prefix, prefix_len) == 0) {
+                if (hidx != NULL) {
+                    *hidx = i;
+                }
+                history_snapshot_free(mutable_h, &snap);
+                return true;
+            }
+        }
+    } else {
+        for (ssize_t i = from; i >= 0; i--) {
+            if (i >= total) {
+                continue;
+            }
+            const history_entry_t* e = history_snapshot_get(&snap, i);
+            const char* entry = e != NULL ? e->command : NULL;
+            if (entry != NULL && strncmp(entry, prefix, prefix_len) == 0) {
+                if (hidx != NULL) {
+                    *hidx = i;
+                }
+                history_snapshot_free(mutable_h, &snap);
+                return true;
+            }
+        }
+    }
+
+    history_snapshot_free(mutable_h, &snap);
+    return false;
+}
 
 static int compare_matches(const void* a, const void* b) {
     const history_match_t* ma = (const history_match_t*)a;
@@ -20909,17 +21443,24 @@ static bool history_set_filename(history_t* h, const char* fname) {
 }
 
 ic_private void history_load_from(history_t* h, const char* fname, long max_entries) {
+    history_load_file(h, fname, max_entries, false);
+}
+
+ic_private void history_load_file(history_t* h, const char* fname, long max_entries, bool shared) {
+    h->shared = shared;
     history_store_release(h->disk_store);
     h->disk_store = NULL;
     h->disk_lock_gen = 0;
     h->has_disk_lock_gen = false;
     h->persistence_failed = false;  // An earlier failure does not disable the new storage.
-    mem_free(h->mem, h->fname);
+    // The caller can pass the path from ic_history_get_filename().
+    const char* previous = h->fname;
     h->fname = NULL;
 
     if (fname != NULL) {
         (void)history_set_filename(h, fname);
     }
+    mem_free(h->mem, previous);
 
     if (max_entries == 0) {
         h->max_entries = 0;
@@ -21414,23 +21955,42 @@ static bool history_trim_to_newest(char* buf, size_t* len, size_t* start, ssize_
     return true;
 }
 
-// Read the end of the file that holds the newest `want` records, or the full file when `want` is
-// negative. *start_out is the file offset of the buffer.
-static bool history_read_file_to_buffer(alloc_t* mem, const char* fname, ssize_t want,
-                                        char** buf_out, size_t* len_out, size_t* start_out,
-                                        struct stat* st_out, bool* has_status_out,
-                                        bool* missing_out) {
+// A shared file can have a large empty prefix. Locate its end with bounded storage.
+static bool history_find_data_start(int fd, size_t size, size_t* start) {
+    char buf[16384];
+    *start = 0;
+    while (*start < size) {
+        const size_t remaining = size - *start;
+        const ssize_t n =
+            pread(fd, buf, remaining < sizeof(buf) ? remaining : sizeof(buf), (off_t)*start);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return false;
+        }
+        size_t i = 0;
+        while (i < (size_t)n && buf[i] == '\n') {
+            ++i;
+        }
+        *start += i;
+        if (i < (size_t)n) {
+            break;
+        }
+    }
+    return true;
+}
+
+// Read the end of the file that holds the newest records.
+static bool history_read_file_to_buffer(history_store_t* store, const char* fname, ssize_t want,
+                                        char** buf_out, size_t* len_out) {
+    alloc_t* mem = store->mem;
     *buf_out = NULL;
     *len_out = 0;
-    *start_out = 0;
-    *has_status_out = false;
-    *missing_out = false;
-
     // Open without blocking and check the opened file so a FIFO cannot hang the reader.
     const int fd = open(fname, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOENT) {
-            *missing_out = true;
             return true;
         }
         return false;
@@ -21445,9 +22005,14 @@ static bool history_read_file_to_buffer(alloc_t* mem, const char* fname, ssize_t
 
     const size_t size =
         (st.st_size > 0 && (uintmax_t)st.st_size < (uintmax_t)SSIZE_MAX) ? (size_t)st.st_size : 0;
-    size_t span = (want < 0 || (size_t)want > size / 128) ? size : (size_t)want * 128;
+    if (size > 65536 && !history_find_data_start(fd, size, &store->data_start)) {
+        (void)close(fd);
+        return false;
+    }
+    const size_t available = size - store->data_start;
+    size_t span = (want < 0 || (size_t)want > available / 128) ? available : (size_t)want * 128;
     if (span < 65536) {
-        span = size < 65536 ? size : 65536;
+        span = available < 65536 ? available : 65536;
     }
     char* buf = NULL;
     size_t len = 0;
@@ -21475,17 +22040,18 @@ static bool history_read_file_to_buffer(alloc_t* mem, const char* fname, ssize_t
             }
             len += (size_t)nread;
         }
-        if (start == 0 || history_trim_to_newest(buf, &len, &start, want)) {
+        if (start == store->data_start || history_trim_to_newest(buf, &len, &start, want)) {
             break;
         }
         mem_free(mem, buf);
-        span = span > size / 2 ? size : span * 2;
+        span = span > available / 2 ? available : span * 2;
     }
     buf[len] = '\0';
 
     struct stat final_status;
-    *has_status_out = fstat(fd, &final_status) == 0 && history_file_same(&st, &final_status, true);
-    *st_out = st;
+    store->has_file_status =
+        fstat(fd, &final_status) == 0 && history_file_same(&st, &final_status, true);
+    store->file_status = st;
     const bool close_ok = (close(fd) == 0);
     if (!close_ok) {
         mem_free(mem, buf);
@@ -21493,7 +22059,8 @@ static bool history_read_file_to_buffer(alloc_t* mem, const char* fname, ssize_t
     }
     *buf_out = buf;
     *len_out = len;
-    *start_out = start;
+    store->file_exists = true;
+    store->window_start = start;
     return true;
 }
 
@@ -21584,6 +22151,9 @@ static bool history_parse_records(history_t* h, history_store_t* store, const ch
         const size_t line_len = nl != NULL ? (size_t)(nl - line) : len - pos;
         pos += line_len + (nl != NULL ? 1 : 0);
         entry.counted = strspn(line, "\r") < line_len;
+        if (entry.foreign && entry.counted) {
+            h->shared = true;
+        }
         store->window_records += entry.counted ? 1 : 0;
 
         if (!history_decode_command_line_arena(h->mem, &store->arena, line, line_len,
@@ -21608,16 +22178,12 @@ static bool history_parse_records(history_t* h, history_store_t* store, const ch
 static bool history_load_records(history_t* h, history_store_t* store, ssize_t want) {
     char* buf = NULL;
     size_t len = 0;
-    bool missing = false;
-    if (!history_read_file_to_buffer(h->mem, h->fname, want, &buf, &len, &store->window_start,
-                                     &store->file_status, &store->has_file_status, &missing)) {
+    if (!history_read_file_to_buffer(store, h->fname, want, &buf, &len)) {
         return false;
     }
-    if (missing) {
+    if (!store->file_exists) {
         return true;
     }
-
-    store->file_exists = true;
     store->loaded_bytes = len;
     store->missing_newline = len > 0 && buf[len - 1] != '\n';
     store->needs_rewrite = store->missing_newline;
@@ -21661,7 +22227,7 @@ static bool history_collect_disk_entries(history_t* h, history_store_t** store_o
             *store_out = store;
             return true;
         }
-        if (store->window_start == 0 || store->count >= h->max_entries) {
+        if (store->window_start == store->data_start || store->count >= h->max_entries) {
             break;
         }
         // Some records do not decode. Load more of the file to get enough entries.
@@ -21670,7 +22236,7 @@ static bool history_collect_disk_entries(history_t* h, history_store_t** store_o
     }
 
     history_read_lock_info(h->fname, &store->file_status, &store->file_limit, &store->file_records);
-    if (store->window_start == 0) {
+    if (store->window_start == store->data_start) {
         store->file_records = store->window_records;
     }
     // Records past the limit of the last writer stay hidden, also for a reader with a larger limit.
@@ -21883,6 +22449,39 @@ ic_public long ic_history_file_limit(const char* fname) {
     return (long)limit;
 }
 
+// Empty lines cannot become history commands or timestamp headers in either shell.
+static bool history_erase_range(int fd, size_t start, size_t end) {
+    char empty[16384];
+    memset(empty, '\n', sizeof(empty));
+    while (start < end) {
+        const size_t len = end - start < sizeof(empty) ? end - start : sizeof(empty);
+        const ssize_t written = pwrite(fd, empty, len, (off_t)start);
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            return false;
+        }
+        start += (size_t)written;
+    }
+    return true;
+}
+
+// A short append can race with a complete append from Bash. The descriptor offset identifies
+// our bytes even after another descriptor changes the size of the file.
+static bool history_append_bytes(history_t* h, int fd, const char* data, size_t len) {
+    ssize_t written;
+    do {
+        written = write(fd, data, len);
+    } while (written < 0 && errno == EINTR);
+    if (written > 0 && (size_t)written < len) {
+        const off_t end = lseek(fd, 0, SEEK_CUR);
+        h->file_changed = end >= written && fcntl(fd, F_SETFL, 0) == 0 &&
+                          history_erase_range(fd, (size_t)(end - written), (size_t)end);
+    }
+    return written == (ssize_t)len;
+}
+
 static bool history_append_single_entry(history_t* h, history_store_t* store,
                                         history_entry_t* new_entry, const char* record_buf,
                                         size_t record_len, bool* appended_out) {
@@ -21928,15 +22527,9 @@ static bool history_append_single_entry(history_t* h, history_store_t* store,
     }
 
     // Write the small formatted record in one syscall under the file lock.
-    const ssize_t wrote = write(fd, record_buf, record_len);
-    if (wrote != (ssize_t)record_len) {
-        // Remove a partial record, unless another program also wrote to the file.
-        if (wrote > 0 && fstat(fd, &opened_status) == 0 &&
-            (size_t)opened_status.st_size == old_len + (size_t)wrote) {
-            (void)!ftruncate(fd, (off_t)old_len);
-        }
+    if (!history_append_bytes(h, fd, record_buf, record_len)) {
         (void)close(fd);
-        return true;
+        return false;
     }
     if (fsync(fd) != 0) {
         (void)close(fd);
@@ -22069,8 +22662,8 @@ static bool history_count_file(history_t* h, history_store_t* store) {
     }
     history_scan_t scan = {0};
     // The store removes only records that it loaded, so no range is omitted in this part.
-    const bool ok =
-        history_visit_file(file, store, 0, store->window_start, history_scan_data, &scan);
+    const bool ok = history_visit_file(file, store, store->data_start, store->window_start,
+                                       history_scan_data, &scan);
     (void)fclose(file);
     if (ok) {
         store->file_records = scan.count + store->window_records;
@@ -22093,6 +22686,11 @@ static bool history_find_first_kept(history_t* h, history_store_t* store, FILE* 
     if (file == NULL || (keep < 0 && store->file_limit <= 0)) {
         return true;
     }
+    if (keep == 0) {
+        *offset = (size_t)store->file_status.st_size;
+        store->file_records = 0;
+        return true;
+    }
     if (!history_count_file(h, store)) {
         return false;
     }
@@ -22103,7 +22701,7 @@ static bool history_find_first_kept(history_t* h, history_store_t* store, FILE* 
     }
     // The lock file can give a wrong count, so count again before the removal of records.
     history_scan_t all = {0};
-    if (!history_visit_file(file, store, 0, size, history_scan_data, &all)) {
+    if (!history_visit_file(file, store, store->data_start, size, history_scan_data, &all)) {
         return false;
     }
     store->file_records = all.count;
@@ -22112,10 +22710,10 @@ static bool history_find_first_kept(history_t* h, history_store_t* store, FILE* 
         return true;
     }
     history_scan_t scan = {.stop = discard};
-    if (!history_visit_file(file, store, 0, size, history_scan_data, &scan)) {
+    if (!history_visit_file(file, store, store->data_start, size, history_scan_data, &scan)) {
         return false;
     }
-    *offset = scan.stopped && keep != 0 ? scan.stop_offset : size;
+    *offset = scan.stopped ? scan.stop_offset : size;
     store->file_records -= scan.count;
     return true;
 }
@@ -22273,6 +22871,48 @@ static bool history_move_late_records(history_t* h, int old_file, off_t offset, 
     return ok;
 }
 
+// Bash can retain an append descriptor after a rename. Keep its inode and all bytes after the
+// snapshot. Only a clear operation or a zero limit can discard the entire file.
+static bool history_write_shared(history_t* h, const history_store_t* store,
+                                 const history_bytebuf_t* records, size_t first_kept, bool clear,
+                                 struct stat* status) {
+    int flags = O_WRONLY | O_APPEND | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW;
+    if (!store->file_exists) {
+        flags |= store->replace_file ? O_CREAT : O_CREAT | O_EXCL;
+    }
+    const int fd = open(h->fname, flags, 0600);
+    if (fd < 0) {
+        h->file_changed = errno == EEXIST || errno == ENOENT;
+        return false;
+    }
+    bool ok = fstat(fd, status) == 0 && S_ISREG(status->st_mode);
+    if (ok && store->file_exists && !history_file_same(&store->file_status, status, true)) {
+        h->file_changed = true;
+        ok = false;
+    }
+    if (ok && (status->st_mode & 07777) != 0600) {
+        ok = fchmod(fd, 0600) == 0;
+    }
+    if (ok && clear) {
+        ok = ftruncate(fd, 0) == 0;
+    }
+    if (ok && records->len > 0) {
+        ok = history_append_bytes(h, fd, records->data, records->len);
+    }
+    if (ok && !clear && (first_kept > 0 || store->omitted_count > 0)) {
+        // On Linux, pwrite with O_APPEND ignores the specified offset.
+        ok = fcntl(fd, F_SETFL, 0) == 0 && history_erase_range(fd, store->data_start, first_kept);
+        for (ssize_t i = 0; ok && i < store->omitted_count; ++i) {
+            const history_range_t* range = &store->omitted[i];
+            if (range->end > first_kept) {
+                ok = history_erase_range(fd, range->start, range->end);
+            }
+        }
+    }
+    ok = ok && fsync(fd) == 0 && fstat(fd, status) == 0;
+    return close(fd) == 0 && ok;
+}
+
 // Replace the file with a copy that has no omitted ranges, keeps the newest `keep` records, and
 // ends with the unsaved entries. The copy keeps all other data, also the records that the store
 // did not load. A negative `keep` keeps all records.
@@ -22310,6 +22950,11 @@ static bool history_write_store(history_t* h, history_store_t* store, ssize_t ke
     size_t first_kept = 0;
     history_bytebuf_t records = {.mem = h->mem, .data = NULL, .len = 0, .cap = 0};
     bool ok = history_find_first_kept(h, store, source, keep, unsaved, &first_kept);
+    if (ok && h->shared && store->missing_newline &&
+        first_kept < (size_t)store->file_status.st_size) {
+        ok = history_bytebuf_append_char(&records, '\n');
+        cache_result = false;
+    }
     ssize_t dropped = 0;
     while (dropped < first_unsaved && store->entries[dropped].raw_offset < first_kept) {
         store->window_records -= store->entries[dropped].counted ? 1 : 0;
@@ -22324,45 +22969,60 @@ static bool history_write_store(history_t* h, history_store_t* store, ssize_t ke
     }
 
     char* temporary = NULL;
-    FILE* file = ok ? history_create_temporary(h, &temporary) : NULL;
-    ok = file != NULL;
+    FILE* file = ok && !h->shared ? history_create_temporary(h, &temporary) : NULL;
     struct stat written_status;
     bool have_written_status = false;
     history_copy_t copy = {.file = file, .written = 0};
-    if (ok) {
-        const size_t size = (size_t)store->file_status.st_size;
-        ok = source == NULL ||
-             history_visit_file(source, store, first_kept, size, history_copy_data, &copy);
-        if (ok && source != NULL && store->missing_newline && copy.written > 0) {
-            ok = fputc('\n', file) != EOF;
-            copy.written++;
+    if (h->shared) {
+        const bool clear = store->replace_file || keep == 0;
+        ok = ok && history_write_shared(h, store, &records, first_kept, clear, &written_status);
+        copy.written = clear ? 0 : (size_t)store->file_status.st_size;
+        have_written_status = ok && (size_t)written_status.st_size == copy.written + records.len;
+        if (clear || first_kept > store->data_start) {
+            store->data_start = clear ? 0 : first_kept;
         }
-        ok = ok && (records.len == 0 || fwrite(records.data, 1, records.len, file) == records.len);
-        ok = fflush(file) == 0 && ferror(file) == 0 && ok;
-        ok = ok && fsync(fileno(file)) == 0;
-        have_written_status = ok && fstat(fileno(file), &written_status) == 0;
-        ok = fclose(file) == 0 && ok;
+        // All retained records still start at their original offsets.
+        first_kept = 0;
+        store->omitted_count = 0;
+    } else {
+        store->data_start = 0;
+        ok = file != NULL;
+        if (ok) {
+            const size_t size = (size_t)store->file_status.st_size;
+            ok = source == NULL ||
+                 history_visit_file(source, store, first_kept, size, history_copy_data, &copy);
+            if (ok && source != NULL && store->missing_newline && copy.written > 0) {
+                ok = fputc('\n', file) != EOF;
+                copy.written++;
+            }
+            ok = ok &&
+                 (records.len == 0 || fwrite(records.data, 1, records.len, file) == records.len);
+            ok = fflush(file) == 0 && ferror(file) == 0 && ok;
+            ok = ok && fsync(fileno(file)) == 0;
+            have_written_status = ok && fstat(fileno(file), &written_status) == 0;
+            ok = fclose(file) == 0 && ok;
+        }
+        // A program that does not use the lock can change the file during the copy.
+        const bool unchanged = !ok || history_file_unchanged(h, store);
+        if (ok && unchanged) {
+            ok = rename(temporary, h->fname) == 0;
+        }
+        if (temporary != NULL && (!ok || !unchanged)) {
+            (void)remove(temporary);
+        }
+        mem_free(h->mem, temporary);
+        ok = ok && unchanged;
     }
     mem_free(h->mem, records.data);
-
-    // A program that does not use the lock can change the file during the copy.
-    const bool unchanged = !ok || history_file_unchanged(h, store);
-    if (ok && unchanged) {
-        ok = rename(temporary, h->fname) == 0;
-    }
-    if (temporary != NULL && (!ok || !unchanged)) {
-        (void)remove(temporary);
-    }
-    mem_free(h->mem, temporary);
     if (source != NULL) {
         bool moved = false;
-        if (ok && unchanged) {
+        if (ok && !h->shared) {
             ok = history_move_late_records(h, fileno(source), store->file_status.st_size, &moved);
         }
         (void)fclose(source);
         cache_result = cache_result && !moved;
     }
-    if (!ok || !unchanged) {
+    if (!ok) {
         return false;
     }
 
@@ -22471,16 +23131,39 @@ ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count) {
     return ok;
 }
 
+static history_t* history_for_file(alloc_t* mem, const char* fname) {
+    history_t* h = history_new(mem);
+    if (h == NULL) {
+        return NULL;
+    }
+    if (!history_set_filename(h, fname)) {
+        history_free(h);
+        return NULL;
+    }
+    h->allow_duplicates = true;
+    h->shared = true;
+    h->max_entries = -1;
+    h->file_max = -1;
+    return h;
+}
+
 ic_private bool history_remove_from_file(alloc_t* mem, const char* fname, ssize_t n,
                                          ssize_t count) {
-    history_t* h = history_new(mem);
+    history_t* h = history_for_file(mem, fname);
     if (h == NULL) {
         return false;
     }
-    h->allow_duplicates = true;
-    h->max_entries = -1;
-    h->file_max = -1;
-    const bool ok = history_set_filename(h, fname) && history_remove_at(h, n, count);
+    const bool ok = history_remove_at(h, n, count);
+    history_free(h);
+    return ok;
+}
+
+ic_private bool history_clear_file(alloc_t* mem, const char* fname) {
+    history_t* h = history_for_file(mem, fname);
+    if (h == NULL) {
+        return false;
+    }
+    const bool ok = history_clear(h);
     history_free(h);
     return ok;
 }
@@ -22494,16 +23177,17 @@ ic_private void history_remove_last(history_t* h) {
     (void)history_remove_at(h, -1, 1);
 }
 
-ic_private void history_clear(history_t* h) {
+ic_private bool history_clear(history_t* h) {
     mem_free(h->mem, h->pending);
     h->pending = NULL;
     const int fd = history_begin_transaction(h);
     if (fd < 0) {
-        return;
+        return false;
     }
-    history_clear_unlocked(h);
-    history_lock_commit(h, fd);
-    history_unlock(fd);
+    history_store_t empty = {.replace_file = true};
+    const bool ok = history_write_store(h, &empty, -1, false);
+    history_end_transaction(h, fd, ok);
+    return ok;
 }
 
 // Load the file, and remove the records past the file limit.
@@ -22523,6 +23207,7 @@ static bool history_load_unlocked(history_t* h, bool* changed) {
     const bool has_removals = history_store_has_removals(store);
     *changed = true;
     if (!store->file_exists || store->needs_rewrite ||
+        (limit == 0 && store->file_status.st_size > 0) ||
         (limit >= 0 && store->file_records > limit) ||
         (limit_changed && history_hidden_records(store) > 0) ||
         (has_removals && (history_hidden_records(store) > 0 || !history_blank_omitted(h, store)))) {
@@ -22912,26 +23597,36 @@ ic_private void ic_env_apply_prompt_markers(ic_env_t* env, const char* prompt_ma
     if (continuation_prompt_marker == NULL) {
         continuation_prompt_marker = prompt_marker;
     }
+    // Either argument can refer to either current marker.
+    char* primary = mem_strdup(env->mem, prompt_marker);
+    char* continuation = mem_strdup(env->mem, continuation_prompt_marker);
+    if (primary == NULL || continuation == NULL) {
+        mem_free(env->mem, primary);
+        mem_free(env->mem, continuation);
+        return;
+    }
     mem_free(env->mem, env->prompt_marker);
     mem_free(env->mem, env->cprompt_marker);
-    env->prompt_marker = mem_strdup(env->mem, prompt_marker);
-    env->cprompt_marker = mem_strdup(env->mem, continuation_prompt_marker);
+    env->prompt_marker = primary;
+    env->cprompt_marker = continuation;
+}
+
+ic_private void ic_env_set_string(ic_env_t* env, char** field, const char* value) {
+    char* copy = mem_strdup(env->mem, value);
+    if (value == NULL || copy != NULL) {
+        mem_free(env->mem, *field);
+        *field = copy;
+    }
 }
 
 ic_private void ic_env_apply_history_search_prompt(ic_env_t* env, const char* prompt_text) {
-    if (prompt_text == NULL) {
-        prompt_text = ic_default_history_search_prompt;
-    }
-    mem_free(env->mem, env->history_search_prompt);
-    env->history_search_prompt = mem_strdup(env->mem, prompt_text);
+    ic_env_set_string(env, &env->history_search_prompt,
+                      prompt_text == NULL ? ic_default_history_search_prompt : prompt_text);
 }
 
 ic_private void ic_env_apply_command_palette_prompt(ic_env_t* env, const char* prompt_text) {
-    if (prompt_text == NULL) {
-        prompt_text = ic_default_command_palette_prompt;
-    }
-    mem_free(env->mem, env->command_palette_prompt);
-    env->command_palette_prompt = mem_strdup(env->mem, prompt_text);
+    ic_env_set_string(env, &env->command_palette_prompt,
+                      prompt_text == NULL ? ic_default_command_palette_prompt : prompt_text);
 }
 
 ic_private const char* ic_env_get_history_search_prompt(ic_env_t* env) {
@@ -23823,6 +24518,21 @@ ic_public bool ic_parse_key_spec(const char* spec, ic_keycode_t* out_key) {
     return true;
 }
 
+ic_public bool ic_bind_key_named(const char* key_spec, const char* action_name) {
+    if (key_spec == NULL || action_name == NULL) {
+        return false;
+    }
+    ic_keycode_t key;
+    if (!ic_parse_key_spec(key_spec, &key)) {
+        return false;
+    }
+    ic_key_action_t action = ic_key_action_from_name(action_name);
+    if (action == IC_KEY_ACTION__MAX) {
+        return false;
+    }
+    return ic_bind_key(key, action);
+}
+
 ic_public bool ic_format_key_spec(ic_keycode_t key, char* buffer, size_t buflen) {
     if (buffer == NULL || buflen == 0) {
         return false;
@@ -24142,6 +24852,7 @@ ic_public const char* ic_key_binding_profile_default_specs(ic_key_action_t actio
     Runtime configuration helpers split from the original isocline.c file.
 -----------------------------------------------------------------------------*/
 
+#include <ctype.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/types.h>
@@ -24213,6 +24924,35 @@ static void ic_env_clear_command_palette_entries(ic_env_t* env) {
     env->command_palette_entry_count = 0;
 }
 
+static bool ic_history_search_sort_key_valid(const char* key) {
+    if (key == NULL || key[0] == '\0') {
+        return false;
+    }
+    for (const char* p = key; *p != '\0'; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (isspace(c) || c == '=') {
+            return false;
+        }
+    }
+    return true;
+}
+
+ic_public const char* ic_get_prompt_marker(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return NULL;
+    }
+    return env->prompt_marker;
+}
+
+ic_public const char* ic_get_continuation_prompt_marker(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return NULL;
+    }
+    return env->cprompt_marker;
+}
+
 ic_public void ic_set_prompt_eol_mark(const char* eol_mark) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
@@ -24241,12 +24981,28 @@ ic_public void ic_set_history_search_prompt(const char* prompt_text) {
     ic_env_apply_history_search_prompt(env, prompt_text);
 }
 
+ic_public const char* ic_get_history_search_prompt(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return NULL;
+    }
+    return ic_env_get_history_search_prompt(env);
+}
+
 ic_public void ic_set_command_palette_prompt(const char* prompt_text) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
         return;
     }
     ic_env_apply_command_palette_prompt(env, prompt_text);
+}
+
+ic_public const char* ic_get_command_palette_prompt(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return NULL;
+    }
+    return ic_env_get_command_palette_prompt(env);
 }
 
 ic_public bool ic_enable_multiline(bool enable) {
@@ -24337,6 +25093,14 @@ ic_public size_t ic_get_history_preview_lines(void) {
     return (env == NULL ? 0 : env->history_preview_lines);
 }
 
+ic_public bool ic_enable_history_preview(bool enable) {
+    return ic_set_history_preview_lines(enable ? SIZE_MAX : 0) != 0;
+}
+
+ic_public bool ic_history_preview_is_enabled(void) {
+    return ic_get_history_preview_lines() != 0;
+}
+
 ic_public bool ic_enable_history_tag_expansion(bool enable) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
@@ -24392,6 +25156,43 @@ ic_public bool ic_history_matches_directory(const char* directory) {
     return env != NULL && history_matches_directory(env->history, directory);
 }
 
+ic_public bool ic_set_history_search_sort(ic_history_search_sort_t sort, const char* metadata_key) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return false;
+    }
+
+    bool needs_metadata_key = false;
+    switch (sort) {
+        case IC_HISTORY_SEARCH_SORT_RECENT:
+        case IC_HISTORY_SEARCH_SORT_COMMAND_ASC:
+        case IC_HISTORY_SEARCH_SORT_COMMAND_DESC:
+            break;
+        case IC_HISTORY_SEARCH_SORT_METADATA_ASC:
+        case IC_HISTORY_SEARCH_SORT_METADATA_DESC:
+            needs_metadata_key = true;
+            break;
+        default:
+            return false;
+    }
+
+    char* key_copy = NULL;
+    if (needs_metadata_key) {
+        if (!ic_history_search_sort_key_valid(metadata_key)) {
+            return false;
+        }
+        key_copy = mem_strdup(env->mem, metadata_key);
+        if (key_copy == NULL) {
+            return false;
+        }
+    }
+
+    mem_free(env->mem, env->history_search_sort_key);
+    env->history_search_sort_key = key_copy;
+    env->history_search_sort = sort;
+    return true;
+}
+
 ic_public ic_history_search_sort_t ic_get_history_search_sort(const char** metadata_key) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
@@ -24421,6 +25222,13 @@ ic_public void ic_set_history(const char* fname, long max_entries) {
         return;
     }
     history_load_from(env->history, fname, max_entries);
+}
+
+ic_public void ic_set_shared_history(const char* fname, long max_entries) {
+    ic_env_t* env = ic_get_env();
+    if (env != NULL) {
+        history_load_file(env->history, fname, max_entries, true);
+    }
 }
 
 ic_public void ic_set_history_file_limit(long max_records) {
@@ -24463,6 +25271,14 @@ ic_public const char* ic_history_get_filename(void) {
     return history_get_filename(env->history);
 }
 
+ic_public void ic_history_remove_last(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return;
+    }
+    history_remove_last(env->history);
+}
+
 ic_public void ic_history_add_with_metadata(const char* entry,
                                             const ic_history_metadata_t* metadata,
                                             size_t metadata_count) {
@@ -24477,12 +25293,16 @@ ic_public void ic_history_add(const char* entry) {
     ic_history_add_with_metadata(entry, NULL, 0);
 }
 
-ic_public void ic_history_clear(void) {
+ic_public bool ic_history_clear_file(const char* fname) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
-        return;
+        return false;
     }
-    history_clear(env->history);
+    return fname == NULL ? history_clear(env->history) : history_clear_file(env->mem, fname);
+}
+
+ic_public void ic_history_clear(void) {
+    (void)ic_history_clear_file(NULL);
 }
 
 ic_public bool ic_enable_vi_mode(bool enable) {
@@ -24532,6 +25352,10 @@ ic_public size_t ic_get_completion_preview_lines(void) {
 
 ic_public bool ic_enable_completion_preview(bool enable) {
     return ic_set_completion_preview_lines(enable ? SIZE_MAX : 0) != 0;
+}
+
+ic_public bool ic_completion_preview_is_enabled(void) {
+    return ic_get_completion_preview_lines() != 0;
 }
 
 ic_public bool ic_enable_completion_auto_menu(bool enable) {
@@ -24875,6 +25699,22 @@ ic_public bool ic_visible_whitespace_is_enabled(void) {
     return env != NULL && env->show_whitespace_characters;
 }
 
+ic_public void ic_set_whitespace_marker(const char* marker) {
+    ic_env_t* env = ic_get_env();
+    if (env != NULL) {
+        ic_env_set_string(env, &env->whitespace_marker,
+                          marker == NULL || marker[0] == '\0' ? NULL : marker);
+    }
+}
+
+ic_public const char* ic_get_whitespace_marker(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return NULL;
+    }
+    return ic_env_get_whitespace_marker(env);
+}
+
 ic_public bool ic_enable_hint(bool enable) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
@@ -24959,6 +25799,17 @@ ic_public void ic_set_prompt_refresh(long interval_ms, ic_prompt_refresh_fun_t* 
     env->prompt_refresh_arg = arg;
 }
 
+ic_public void ic_set_tty_esc_delay(long initial_delay_ms, long followup_delay_ms) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return;
+    }
+    if (env->tty == NULL) {
+        return;
+    }
+    tty_set_esc_delay(env->tty, initial_delay_ms, followup_delay_ms);
+}
+
 ic_public bool ic_enable_highlight(bool enable) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
@@ -24982,6 +25833,14 @@ ic_public bool ic_enable_menu_controls(bool enable) {
 ic_public bool ic_menu_controls_are_enabled(void) {
     const ic_env_t* env = ic_get_env();
     return env != NULL && !env->no_help;
+}
+
+ic_public bool ic_enable_inline_help(bool enable) {
+    return ic_enable_menu_controls(enable);
+}
+
+ic_public bool ic_inline_help_is_enabled(void) {
+    return ic_menu_controls_are_enabled();
 }
 
 ic_public ic_status_hint_mode_t ic_set_status_hint_mode(ic_status_hint_mode_t mode) {
@@ -25062,6 +25921,20 @@ ic_public ic_mouse_clicking_mode_t ic_get_mouse_clicking_mode(void) {
     return ic_normalize_mouse_clicking_mode(env->mouse_reporting_mode);
 }
 
+ic_public bool ic_enable_mouse_clicking(bool enable) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return false;
+    }
+    bool prev = env->mouse_reporting_enabled_by_default;
+    env->mouse_reporting_enabled_by_default = enable;
+    if (enable && (env->mouse_reporting_mode == IC_MOUSE_CLICKING_DISABLED ||
+                   env->mouse_reporting_mode == IC_MOUSE_CLICKING_MENU_ONLY)) {
+        env->mouse_reporting_mode = IC_MOUSE_CLICKING_SIMPLE;
+    }
+    return prev;
+}
+
 ic_public bool ic_enable_mouse_reporting_status_line(bool enable) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
@@ -25093,6 +25966,50 @@ ic_public bool ic_inline_right_prompt_follows_cursor(void) {
         return false;
     }
     return env->inline_right_prompt_follows_cursor;
+}
+
+ic_public bool ic_enable_brace_matching(bool enable) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return false;
+    }
+    bool prev = env->no_bracematch;
+    env->no_bracematch = !enable;
+    return !prev;
+}
+
+static void ic_set_brace_pairs(ic_env_t* env, const char** field, const char* pairs) {
+    const ssize_t length = ic_strlen(pairs);
+    const bool valid = length > 0 && length % 2 == 0;
+    char* copy = valid ? mem_strdup(env->mem, pairs) : NULL;
+    if (!valid || copy != NULL) {
+        mem_free(env->mem, *field);
+        *field = copy;
+    }
+}
+
+ic_public void ic_set_matching_braces(const char* brace_pairs) {
+    ic_env_t* env = ic_get_env();
+    if (env != NULL) {
+        ic_set_brace_pairs(env, &env->match_braces, brace_pairs);
+    }
+}
+
+ic_public bool ic_enable_brace_insertion(bool enable) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return false;
+    }
+    bool prev = env->no_autobrace;
+    env->no_autobrace = !enable;
+    return !prev;
+}
+
+ic_public void ic_set_insertion_braces(const char* brace_pairs) {
+    ic_env_t* env = ic_get_env();
+    if (env != NULL) {
+        ic_set_brace_pairs(env, &env->auto_braces, brace_pairs);
+    }
 }
 
 ic_public bool ic_add_abbreviation(const char* trigger, const char* expansion) {
@@ -25143,6 +26060,28 @@ ic_public bool ic_add_abbreviation(const char* trigger, const char* expansion) {
     entry->expansion = expansion_copy;
     entry->trigger_len = trigger_len;
     env->abbreviation_count += 1;
+    return true;
+}
+
+ic_public bool ic_remove_abbreviation(const char* trigger) {
+    ic_env_t* env = ic_get_env();
+    ssize_t index = -1;
+    ic_abbreviation_entry_t* entry =
+        ic_env_find_abbreviation(env, trigger, ic_strlen(trigger), &index);
+    if (entry == NULL) {
+        return false;
+    }
+
+    mem_free(env->mem, entry->trigger);
+    mem_free(env->mem, entry->expansion);
+
+    ssize_t remaining = env->abbreviation_count - index - 1;
+    if (remaining > 0) {
+        ic_memmove(&env->abbreviations[index], &env->abbreviations[index + 1],
+                   remaining * ssizeof(ic_abbreviation_entry_t));
+    }
+
+    env->abbreviation_count -= 1;
     return true;
 }
 
@@ -25231,6 +26170,30 @@ ic_public void ic_clear_command_palette_entries(void) {
     ic_env_clear_command_palette_entries(env);
 }
 
+ic_public size_t ic_list_command_palette_entries(ic_command_palette_entry_t* buffer,
+                                                 size_t capacity) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->command_palette_entry_count <= 0 ||
+        env->command_palette_entries == NULL) {
+        return 0;
+    }
+
+    size_t count = to_size_t(env->command_palette_entry_count);
+    if (buffer == NULL || capacity == 0) {
+        return count;
+    }
+
+    size_t limit = (count < capacity ? count : capacity);
+    for (size_t i = 0; i < limit; ++i) {
+        const ic_command_palette_entry_internal_t* src = &env->command_palette_entries[i];
+        buffer[i].id = src->id;
+        buffer[i].name = src->name;
+        buffer[i].description = src->description;
+        buffer[i].keywords = src->keywords;
+    }
+    return limit;
+}
+
 ic_public void ic_set_command_palette_entry_handler(ic_command_palette_entry_handler_t* handler,
                                                     void* arg) {
     ic_env_t* env = ic_get_env();
@@ -25285,6 +26248,19 @@ ic_public void ic_free(void* p) {
     }
     mem_free(env->mem, p);
 }
+
+ic_public void* ic_malloc(size_t sz) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return NULL;
+    }
+    return mem_malloc(env->mem, to_ssize_t(sz));
+}
+
+ic_public const char* ic_strdup(const char* s) {
+    ic_env_t* env = ic_get_env();
+    return env == NULL ? NULL : mem_strdup(env->mem, s);
+}
 /* End core/isocline_options.c */
 
 /* Begin terminal/isocline_print.c */
@@ -25320,6 +26296,29 @@ ic_public void ic_free(void* p) {
 
 #include <stdarg.h>
 
+ic_public void ic_printf(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    ic_vprintf(fmt, ap);
+    va_end(ap);
+}
+
+ic_public void ic_vprintf(const char* fmt, va_list args) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->bbcode == NULL) {
+        return;
+    }
+    bbcode_vprintf(env->bbcode, fmt, args);
+}
+
+ic_public void ic_print(const char* s) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->bbcode == NULL) {
+        return;
+    }
+    bbcode_print(env->bbcode, s);
+}
+
 ic_public void ic_println(const char* s) {
     ic_env_t* env = ic_get_env();
     if (env == NULL || env->bbcode == NULL) {
@@ -25334,6 +26333,22 @@ void ic_style_def(const char* name, const char* fmt) {
         return;
     }
     bbcode_style_def(env->bbcode, name, fmt);
+}
+
+void ic_style_open(const char* fmt) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->bbcode == NULL) {
+        return;
+    }
+    bbcode_style_open(env->bbcode, fmt);
+}
+
+void ic_style_close(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->bbcode == NULL) {
+        return;
+    }
+    bbcode_style_close(env->bbcode);
 }
 /* End terminal/isocline_print.c */
 
@@ -25680,6 +26695,24 @@ static ic_readline_result_t ic_readline_with_status_impl(const char* prompt_text
     return result;
 }
 
+ic_public const char* ic_readline_disposition_name(ic_readline_disposition_t disposition) {
+    switch (disposition) {
+        case IC_READLINE_DISPOSITION_SUBMIT:
+            return "submit";
+        case IC_READLINE_DISPOSITION_INTERRUPT:
+            return "interrupt";
+        case IC_READLINE_DISPOSITION_EOF:
+            return "eof";
+        case IC_READLINE_DISPOSITION_STOP:
+            return "stop";
+        case IC_READLINE_DISPOSITION_IDLE:
+            return "idle";
+        case IC_READLINE_DISPOSITION_ERROR:
+        default:
+            return "error";
+    }
+}
+
 ic_public ic_readline_result_t ic_readline_with_status(const char* prompt_text,
                                                        const char* inline_right_text,
                                                        const char* initial_input) {
@@ -25692,6 +26725,16 @@ ic_public ic_readline_result_t ic_readline_with_status_at_cursor(const char* pro
                                                                  size_t initial_cursor_pos) {
     return ic_readline_with_status_impl(prompt_text, inline_right_text, initial_input,
                                         initial_cursor_pos, true);
+}
+
+ic_public char* ic_readline(const char* prompt_text, const char* inline_right_text,
+                            const char* initial_input) {
+    return ic_readline_with_status(prompt_text, inline_right_text, initial_input).input;
+}
+
+ic_public bool ic_async_stop(void) {
+    ic_env_t* env = ic_get_env_if_initialized();
+    return env != NULL && env->tty != NULL && tty_code_pushback(env->tty, KEY_EVENT_INTERRUPT);
 }
 
 ic_public void ic_print_prompt(const char* prompt_text, bool continuation_line) {
@@ -25875,6 +26918,17 @@ ic_public void ic_mark_command_finished(int exit_status) {
     env->terminal_region_state = IC_TERMINAL_REGION_NONE;
 }
 
+ic_public void ic_term_init(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return;
+    }
+    if (env->term == NULL) {
+        return;
+    }
+    term_start_raw(env->term);
+}
+
 ic_public bool ic_push_key_event(ic_keycode_t key) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
@@ -25968,6 +27022,17 @@ ic_public bool ic_read_next_key_timeout(long timeout_ms, ic_keycode_t* out_key) 
     return tty_read_timeout(env->tty, timeout_ms, out_key);
 }
 
+ic_public void ic_term_done(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return;
+    }
+    if (env->term == NULL) {
+        return;
+    }
+    term_end_raw(env->term, false);
+}
+
 ic_public void ic_term_flush(void) {
     ic_env_t* env = ic_get_env();
     if (env == NULL || env->term == NULL) {
@@ -25984,6 +27049,57 @@ ic_public void ic_term_write(const char* s) {
     term_write(env->term, s);
 }
 
+ic_public void ic_term_writeln(const char* s) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return;
+    }
+    if (env->term == NULL) {
+        return;
+    }
+    term_writeln(env->term, s);
+}
+
+ic_public void ic_term_writef(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    ic_term_vwritef(fmt, ap);
+    va_end(ap);
+}
+
+ic_public void ic_term_vwritef(const char* fmt, va_list args) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return;
+    }
+    if (env->term == NULL) {
+        return;
+    }
+    term_vwritef(env->term, fmt, args);
+}
+
+ic_public void ic_term_reset(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return;
+    }
+    if (env->term == NULL) {
+        return;
+    }
+    term_attr_reset(env->term);
+}
+
+ic_public void ic_term_style(const char* style) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return;
+    }
+    if (env->term == NULL || env->bbcode == NULL) {
+        return;
+    }
+    term_set_attr(env->term, bbcode_style(env->bbcode, style));
+}
+
 ic_public int ic_term_get_color_bits(void) {
     ic_env_t* env = ic_get_env();
     if (env == NULL || env->term == NULL) {
@@ -25998,6 +27114,82 @@ ic_public void ic_term_mark_line_visible(bool visible) {
         return;
     }
     term_mark_line_visible(env->term, visible);
+}
+
+ic_public void ic_term_bold(bool enable) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    term_bold(env->term, enable);
+}
+
+ic_public void ic_term_underline(bool enable) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    term_underline(env->term, enable);
+}
+
+ic_public void ic_term_italic(bool enable) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    term_italic(env->term, enable);
+}
+
+ic_public void ic_term_reverse(bool enable) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    term_reverse(env->term, enable);
+}
+
+ic_public void ic_term_color_ansi(bool foreground, int ansi_color) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    ic_color_t color = color_from_ansi256(ansi_color);
+    if (foreground) {
+        term_color(env->term, color);
+    } else {
+        term_bgcolor(env->term, color);
+    }
+}
+
+ic_public void ic_term_color_rgb(bool foreground, uint32_t hcolor) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    ic_color_t color = ic_rgb(hcolor);
+    if (foreground) {
+        term_color(env->term, color);
+    } else {
+        term_bgcolor(env->term, color);
+    }
+}
+
+ic_public void ic_term_underline_color_ansi(int ansi_color) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    ic_color_t color = color_from_ansi256(ansi_color);
+    term_underline_color(env->term, color);
+}
+
+ic_public void ic_term_underline_color_rgb(uint32_t hcolor) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    ic_color_t color = ic_rgb(hcolor);
+    term_underline_color(env->term, color);
 }
 /* End terminal/isocline_terminal.c */
 
@@ -26323,6 +27515,11 @@ ic_public bool ic_enable_typeahead(bool enable) {
     return previous;
 }
 
+ic_public bool ic_typeahead_is_enabled(void) {
+    ic_env_t* env = ic_get_env();
+    return (env != NULL && env->typeahead_enabled);
+}
+
 ic_public void ic_prepare_terminal_for_command(void) {
     ic_env_t* env = ic_get_env();
     if (env == NULL || env->tty == NULL) {
@@ -26340,6 +27537,16 @@ ic_public void ic_recover_terminal(void) {
     (void)ic_typeahead_capture_available_input();
     tty_adopt_external_modes(env->tty);
     tty_enable_typeahead_capture_mode(env->tty, false);
+}
+
+ic_public void ic_set_typeahead_capture_allowed_callback(
+    ic_typeahead_capture_allowed_fun_t* callback, void* arg) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return;
+    }
+    env->typeahead_capture_allowed_callback = callback;
+    env->typeahead_capture_allowed_arg = arg;
 }
 
 ic_public bool ic_typeahead_capture_available_input(void) {
@@ -27623,6 +28830,18 @@ ic_private char* sbuf_strdup_from_utf8(stringbuf_t* sbuf) {
     return s;
 }
 
+ic_public long ic_prev_char(const char* s, long pos) {
+    ssize_t len = ic_strlen(s);
+    if (pos < 0 || pos > len) {
+        return -1;
+    }
+    ssize_t ofs = str_prev_ofs(s, pos, NULL);
+    if (ofs <= 0) {
+        return -1;
+    }
+    return (pos - ofs);
+}
+
 ic_public long ic_next_char(const char* s, long pos) {
     ssize_t len = ic_strlen(s);
     if (pos < 0 || pos > len) {
@@ -27642,6 +28861,10 @@ ic_public bool ic_char_is_white(const char* s, long len) {
     }
     const char c = *s;
     return (c == ' ' || c == '\t' || c == '\n' || c == '\r');
+}
+
+ic_public bool ic_char_is_nonwhite(const char* s, long len) {
+    return !ic_char_is_white(s, len);
 }
 
 static const char* parse_decimal_prefix(const char* s, ssize_t* out) {
@@ -27711,6 +28934,30 @@ ic_public bool ic_char_is_nonseparator(const char* s, long len) {
     return !ic_char_is_separator(s, len);
 }
 
+ic_public bool ic_char_is_digit(const char* s, long len) {
+    if (s == NULL || len != 1) {
+        return false;
+    }
+    const char c = *s;
+    return (c >= '0' && c <= '9');
+}
+
+ic_public bool ic_char_is_hexdigit(const char* s, long len) {
+    if (s == NULL || len != 1) {
+        return false;
+    }
+    const char c = *s;
+    return ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'));
+}
+
+ic_public bool ic_char_is_letter(const char* s, long len) {
+    if (s == NULL || len <= 0) {
+        return false;
+    }
+    const char c = *s;
+    return ((uint8_t)c >= 0x80 || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+}
+
 // Convenience: character class for identifier letters (`[A-Za-z0-9_-]` and any
 // unicode > 0x80).
 ic_public bool ic_char_is_idletter(const char* s, long len) {
@@ -27731,6 +28978,32 @@ ic_public bool ic_char_is_filename_letter(const char* s, long len) {
     return ((uint8_t)c >= 0x80 || (strchr(" \t\r\n`@$><=;|&{}()[]", c) == NULL));
 }
 
+ic_public long ic_is_token(const char* s, long pos, ic_is_char_class_fun_t* is_token_char) {
+    if (s == NULL || pos < 0 || is_token_char == NULL) {
+        return -1;
+    }
+    ssize_t len = ic_strlen(s);
+    if (pos >= len) {
+        return -1;
+    }
+    const ssize_t previous = str_prev_ofs(s, pos, NULL);
+    if (previous > 0 && is_token_char(s + pos - previous, (long)previous)) {
+        return -1;  // token start?
+    }
+    ssize_t i = pos;
+    while (i < len) {
+        ssize_t next = str_next_ofs(s, len, i, NULL);
+        if (next <= 0) {
+            return -1;
+        }
+        if (!is_token_char(s + i, (long)next)) {
+            break;
+        }
+        i += next;
+    }
+    return (i - pos);
+}
+
 static int ic_strncmp(const char* s1, const char* s2, ssize_t n) {
     return strncmp(s1, s2, to_size_t(n));
 }
@@ -27743,6 +29016,30 @@ ic_private ssize_t ic_count_end_overlap(const char* s, const char* postfix) {
     for (ssize_t count = ic_strlen(postfix); count > 0; count--) {
         if (count <= slen && ic_strncmp(&s[slen - count], postfix, count) == 0) {
             return count;
+        }
+    }
+    return 0;
+}
+
+ic_public long ic_match_token(const char* s, long pos, ic_is_char_class_fun_t* is_token_char,
+                              const char* token) {
+    long n = ic_is_token(s, pos, is_token_char);
+    if (n > 0 && token != NULL && n == ic_strlen(token) && ic_strncmp(s + pos, token, n) == 0) {
+        return n;
+    } else {
+        return 0;
+    }
+}
+
+ic_public long ic_match_any_token(const char* s, long pos, ic_is_char_class_fun_t* is_token_char,
+                                  const char** tokens) {
+    long n = ic_is_token(s, pos, is_token_char);
+    if (n <= 0 || tokens == NULL) {
+        return 0;
+    }
+    for (const char** token = tokens; *token != NULL; token++) {
+        if (n == ic_strlen(*token) && ic_strncmp(s + pos, *token, n) == 0) {
+            return n;
         }
     }
     return 0;
@@ -28366,8 +29663,12 @@ ic_private void term_clear_lines_to_end(term_t* term) {
 static void term_writef(term_t* term, const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    (void)sbuf_append_vprintf(term->buf, fmt, ap);
+    term_vwritef(term, fmt, ap);
     va_end(ap);
+}
+
+ic_private void term_vwritef(term_t* term, const char* fmt, va_list args) {
+    (void)sbuf_append_vprintf(term->buf, fmt, args);
 }
 
 ic_private void term_write_formatted(term_t* term, const char* s, const attr_t* attrs) {
@@ -29513,7 +30814,7 @@ static bool tty_code_pop(tty_t* tty, code_t* code) {
     return popped;
 }
 
-ic_private void tty_code_pushback(tty_t* tty, code_t c) {
+ic_private bool tty_code_pushback(tty_t* tty, code_t c) {
     tty_push_lock();
     const bool pushed = tty->push_count < TTY_PUSH_MAX;
     if (pushed) {
@@ -29524,6 +30825,7 @@ ic_private void tty_code_pushback(tty_t* tty, code_t c) {
     if (pushed) {
         tty_wakeup(tty);
     }
+    return pushed;
 }
 
 ic_private bool tty_cpop(tty_t* tty, uint8_t* c) {
@@ -31348,6 +32650,34 @@ invalid_sequence:
     return false;
 }
 
+int unicode_encode_utf8(unicode_codepoint_t codepoint, uint8_t out[4]) {
+    if (!unicode_is_valid_codepoint(codepoint) || out == NULL) {
+        return 0;
+    }
+
+    if (codepoint < 0x80) {
+        out[0] = (uint8_t)codepoint;
+        return 1;
+    }
+    if (codepoint < 0x800) {
+        out[0] = (uint8_t)(0xC0 | (codepoint >> 6));
+        out[1] = (uint8_t)(0x80 | (codepoint & 0x3F));
+        return 2;
+    }
+    if (codepoint < 0x10000) {
+        out[0] = (uint8_t)(0xE0 | (codepoint >> 12));
+        out[1] = (uint8_t)(0x80 | ((codepoint >> 6) & 0x3F));
+        out[2] = (uint8_t)(0x80 | (codepoint & 0x3F));
+        return 3;
+    }
+
+    out[0] = (uint8_t)(0xF0 | (codepoint >> 18));
+    out[1] = (uint8_t)(0x80 | ((codepoint >> 12) & 0x3F));
+    out[2] = (uint8_t)(0x80 | ((codepoint >> 6) & 0x3F));
+    out[3] = (uint8_t)(0x80 | (codepoint & 0x3F));
+    return 4;
+}
+
 bool unicode_is_valid_codepoint(unicode_codepoint_t codepoint) {
     if (codepoint > 0x10FFFF) {
         return false;
@@ -31394,6 +32724,116 @@ int unicode_codepoint_width(unicode_codepoint_t codepoint) {
     }
 
     return 1;
+}
+
+size_t unicode_calculate_display_width(const char* str, size_t str_len, size_t* count_ansi_chars,
+                                       size_t* count_visible_chars) {
+    size_t display_width = 0;
+    size_t ansi_chars = 0;
+    size_t visible_chars = 0;
+
+    const uint8_t* data = (const uint8_t*)str;
+    ssize_t len = (ssize_t)str_len;
+    ssize_t pos = 0;
+
+    while (pos < len) {
+        if (data[pos] == '\033' && pos + 1 < len) {
+            pos++;
+            ansi_chars++;
+
+            if (data[pos] == '[') {
+                pos++;
+                ansi_chars++;
+
+                while (pos < len && ((data[pos] >= '0' && data[pos] <= '9') || data[pos] == ';' ||
+                                     data[pos] == ':' || data[pos] == '<' || data[pos] == '=' ||
+                                     data[pos] == '>' || data[pos] == '?')) {
+                    pos++;
+                    ansi_chars++;
+                }
+
+                if (pos < len) {
+                    pos++;
+                    ansi_chars++;
+                }
+            } else if (data[pos] == ']') {
+                pos++;
+                ansi_chars++;
+
+                while (pos < len) {
+                    if (data[pos] == '\007') {
+                        pos++;
+                        ansi_chars++;
+                        break;
+                    }
+                    if (data[pos] == '\033' && pos + 1 < len && data[pos + 1] == '\\') {
+                        pos += 2;
+                        ansi_chars += 2;
+                        break;
+                    }
+                    pos++;
+                    ansi_chars++;
+                }
+            } else {
+                pos++;
+                ansi_chars++;
+            }
+            continue;
+        }
+
+        unicode_codepoint_t codepoint = 0;
+        ssize_t bytes_read = 0;
+        bool ok = unicode_decode_utf8(data + pos, len - pos, &codepoint, &bytes_read);
+        if (!ok || bytes_read <= 0) {
+            ++display_width;
+            ++visible_chars;
+            pos += (bytes_read > 0) ? bytes_read : 1;
+            continue;
+        }
+
+        int char_width = unicode_codepoint_width(codepoint);
+        if (char_width > 0) {
+            display_width += (size_t)char_width;
+            ++visible_chars;
+        }
+
+        pos += bytes_read;
+    }
+
+    if (count_ansi_chars != NULL) {
+        *count_ansi_chars = ansi_chars;
+    }
+    if (count_visible_chars != NULL) {
+        *count_visible_chars = visible_chars;
+    }
+
+    return display_width;
+}
+
+size_t unicode_calculate_utf8_width(const char* str, size_t str_len) {
+    size_t width = 0;
+
+    const uint8_t* data = (const uint8_t*)str;
+    ssize_t len = (ssize_t)str_len;
+    ssize_t pos = 0;
+
+    while (pos < len) {
+        unicode_codepoint_t codepoint = 0;
+        ssize_t bytes_read = 0;
+        bool ok = unicode_decode_utf8(data + pos, len - pos, &codepoint, &bytes_read);
+        if (!ok || bytes_read <= 0) {
+            ++width;
+            pos += (bytes_read > 0) ? bytes_read : 1;
+            continue;
+        }
+
+        int char_width = unicode_codepoint_width(codepoint);
+        width += (char_width > 0) ? (size_t)char_width : 0;
+
+        pos += bytes_read;
+    }
+
+    return width;
 }
 /* End terminal/unicode.c */
 

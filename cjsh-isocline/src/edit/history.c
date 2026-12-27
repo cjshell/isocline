@@ -97,6 +97,7 @@ struct history_store_s {
     bool missing_newline;
     size_t mutations_since_compact;
     size_t loaded_bytes;
+    size_t data_start;    // End of the empty prefix in a shared file.
     size_t window_start;  // File offset of the part that was loaded.
     history_range_t* omitted;
     ssize_t omitted_count;
@@ -109,6 +110,7 @@ struct history_store_s {
 
 struct history_s {
     const char* fname;
+    bool shared;  // Another program can hold an append descriptor across transactions.
     alloc_t* mem;
     bool allow_duplicates;
     bool auto_add;
@@ -820,6 +822,7 @@ static bool history_store_clone(history_t* h, const history_store_t* src,
     dst->needs_rewrite = src->needs_rewrite;
     dst->missing_newline = src->missing_newline;
     dst->loaded_bytes = src->loaded_bytes;
+    dst->data_start = src->data_start;
     dst->window_start = src->window_start;
     dst->window_records = src->window_records;
     dst->removed_records = src->removed_records;
@@ -1380,21 +1383,6 @@ static bool history_remove_at_unlocked(history_t* h, ssize_t n, ssize_t count) {
     return ok;
 }
 
-static void history_clear_unlocked(history_t* h) {
-    if (h->fname == NULL || history_is_disabled(h)) {
-        return;
-    }
-    history_store_t* empty = history_store_new(h->mem);
-    if (empty == NULL) {
-        return;
-    }
-    empty->replace_file = true;
-    (void)history_write_store(h, empty, -1, false);
-    history_store_release(h->disk_store);
-    h->disk_store = NULL;
-    history_store_release(empty);
-}
-
 #include "history_search.c"
 
 #include "history_file.c"
@@ -1479,16 +1467,39 @@ ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count) {
     return ok;
 }
 
+static history_t* history_for_file(alloc_t* mem, const char* fname) {
+    history_t* h = history_new(mem);
+    if (h == NULL) {
+        return NULL;
+    }
+    if (!history_set_filename(h, fname)) {
+        history_free(h);
+        return NULL;
+    }
+    h->allow_duplicates = true;
+    h->shared = true;
+    h->max_entries = -1;
+    h->file_max = -1;
+    return h;
+}
+
 ic_private bool history_remove_from_file(alloc_t* mem, const char* fname, ssize_t n,
                                          ssize_t count) {
-    history_t* h = history_new(mem);
+    history_t* h = history_for_file(mem, fname);
     if (h == NULL) {
         return false;
     }
-    h->allow_duplicates = true;
-    h->max_entries = -1;
-    h->file_max = -1;
-    const bool ok = history_set_filename(h, fname) && history_remove_at(h, n, count);
+    const bool ok = history_remove_at(h, n, count);
+    history_free(h);
+    return ok;
+}
+
+ic_private bool history_clear_file(alloc_t* mem, const char* fname) {
+    history_t* h = history_for_file(mem, fname);
+    if (h == NULL) {
+        return false;
+    }
+    const bool ok = history_clear(h);
     history_free(h);
     return ok;
 }
@@ -1502,16 +1513,17 @@ ic_private void history_remove_last(history_t* h) {
     (void)history_remove_at(h, -1, 1);
 }
 
-ic_private void history_clear(history_t* h) {
+ic_private bool history_clear(history_t* h) {
     mem_free(h->mem, h->pending);
     h->pending = NULL;
     const int fd = history_begin_transaction(h);
     if (fd < 0) {
-        return;
+        return false;
     }
-    history_clear_unlocked(h);
-    history_lock_commit(h, fd);
-    history_unlock(fd);
+    history_store_t empty = {.replace_file = true};
+    const bool ok = history_write_store(h, &empty, -1, false);
+    history_end_transaction(h, fd, ok);
+    return ok;
 }
 
 // Load the file, and remove the records past the file limit.
@@ -1531,6 +1543,7 @@ static bool history_load_unlocked(history_t* h, bool* changed) {
     const bool has_removals = history_store_has_removals(store);
     *changed = true;
     if (!store->file_exists || store->needs_rewrite ||
+        (limit == 0 && store->file_status.st_size > 0) ||
         (limit >= 0 && store->file_records > limit) ||
         (limit_changed && history_hidden_records(store) > 0) ||
         (has_removals && (history_hidden_records(store) > 0 || !history_blank_omitted(h, store)))) {

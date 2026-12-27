@@ -86,7 +86,8 @@ typedef struct history_snapshot_s {
 
 ic_private history_t* history_new(alloc_t* mem);
 ic_private void history_free(history_t* h);
-ic_private void history_clear(history_t* h);
+ic_private bool history_clear(history_t* h);
+ic_private bool history_clear_file(alloc_t* mem, const char* fname);
 ic_private bool history_enable_duplicates(history_t* h, bool enable);
 ic_private bool history_set_fuzzy_case_sensitive(history_t* h, bool enable);
 ic_private bool history_is_fuzzy_case_sensitive(const history_t* h);
@@ -103,6 +104,7 @@ ic_private bool history_visit_entries(history_t* h, ic_history_visit_fun_t* visi
 ic_private const char* history_get_filename(const history_t* h);
 
 ic_private void history_load_from(history_t* h, const char* fname, long max_entries);
+ic_private void history_load_file(history_t* h, const char* fname, long max_entries, bool shared);
 ic_private void history_set_file_limit(history_t* h, long max_records);
 ic_private void history_apply_file_limit(history_t* h);
 ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count);
@@ -133,6 +135,10 @@ typedef struct history_match_s {
     ssize_t match_len;  // length of match
 } history_match_t;
 
+ic_private bool history_search(const history_t* h, ssize_t from, const char* search, bool backward,
+                               ssize_t* hidx, ssize_t* hpos);
+ic_private bool history_search_prefix(const history_t* h, ssize_t from, const char* prefix,
+                                      bool backward, ssize_t* hidx);
 ic_private bool history_snapshot_fuzzy_search(const history_t* h, const history_snapshot_t* snap,
                                               const char* query, history_match_t* matches,
                                               ssize_t max_matches, ssize_t* match_count,

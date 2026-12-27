@@ -40,13 +40,16 @@
 #include "history.h"
 #include "isocline.h"
 #include "keybindings.h"
-#include "keycodes.h"
 #include "stringbuf.h"
 #include "term.h"
 #include "tty.h"
 
 struct ic_keybinding_profile_s;
 struct editor_s;
+
+//-------------------------------------------------------------
+// Environment
+//-------------------------------------------------------------
 
 typedef struct ic_abbreviation_entry_s {
     char* trigger;
@@ -83,17 +86,14 @@ struct ic_env_s {
     ic_readline_event_fun_t* readline_event_callback;
     void* readline_event_arg;
     bool readline_event_pending;                       // deferred while a nested menu is open
-    ic_keycode_t* plain_read_event;                    // event of the plain reader callback
-    char plain_input[4096];                            // block that the plain reader holds
-    ssize_t plain_input_next;                          // next byte to use in plain_input
-    ssize_t plain_input_length;                        // number of bytes in plain_input
     stringbuf_t* notifications;                        // text queued on the readline thread
     ic_status_message_fun_t* status_message_callback;  // callback for status message text
     void* status_message_arg;                          // user state for status callback
     ic_check_for_continuation_or_return_fun_t*
         continuation_check_callback;  // callback that decides whether to submit or continue
     void* continuation_check_arg;     // user state for the continuation callback
-    bool (*typeahead_capture_allowed_callback)(void* arg);  // callback that gates typeahead capture
+    ic_typeahead_capture_allowed_fun_t*
+        typeahead_capture_allowed_callback;  // callback that gates typeahead capture
     void* typeahead_capture_allowed_arg;     // user state for the typeahead gate callback
     ic_status_hint_mode_t status_hint_mode;  // rendering behavior for default hints
     ic_mouse_clicking_mode_t
@@ -122,12 +122,14 @@ struct ic_env_s {
     bool completion_click_accept_enabled;  // should completion clicks accept immediately?
     ic_menu_highlight_mode_t menu_highlight_mode;  // syntax highlight completion/history menus
     bool complete_autotab;                         // try to keep completing after a completion?
-    bool no_multiline_indent;                      // do not indent continuation lines?
-    bool no_help;                                  // hide the menu control help line?
-    bool no_hint;                                  // disable hints?
-    bool no_highlight;                             // disable highlighting?
-    bool no_bracematch;                            // disable brace matching?
-    bool no_autobrace;                             // disable automatic brace insertion?
+    bool no_multiline_indent;                      // indent continuation lines to line up under the
+                                                   // initial prompt
+    bool no_help;                                  // show short help line for history search etc.
+    bool no_hint;                                  // allow hinting?
+    bool no_highlight;                             // enable highlighting?
+    bool no_bracematch;                            // enable brace matching?
+    bool no_autobrace;                             // enable automatic brace insertion?
+                                                   // completions?
     bool spell_correct;                            // enable spell correction on completions?
     bool spell_correct_on_enter;                   // apply single spell correction when submitting?
     bool show_line_numbers;                        // show line numbers in multiline mode?
@@ -138,7 +140,6 @@ struct ic_env_s {
                                                        // prompts are active?
     bool replace_prompt_line_with_line_number;         // swap final prompt line with line numbers?
     bool show_whitespace_characters;                   // visualize spaces while editing?
-    bool word_wrap;                                    // keep input words on one row when possible
     bool inline_right_prompt_follows_cursor;           // right prompt tracks cursor row
     bool bracketed_paste_enabled;                      // bracketed paste mode active
     bool readline_terminal_suspended;                  // external program owns the terminal
@@ -150,8 +151,6 @@ struct ic_env_s {
     bool multiline_expand_on_submit;
     bool history_tag_expansion;
     bool status_message_debounce_active;
-    bool vi_mode_enabled;                // opt-in modal Vi editing (insert and normal modes)
-    bool vi_yank_linewise;               // whether vi_yank_buffer holds full lines
     size_t multiline_start_line_count;   // prefill multiline prompts with this many lines
     size_t multiline_max_line_count;     // maximum visible input rows in multiline mode
     size_t multiline_bottom_line_count;  // content-row margin around the cursor or menu selection
@@ -172,7 +171,6 @@ struct ic_env_s {
     ssize_t key_binding_count;
     ssize_t key_binding_capacity;
     const struct ic_keybinding_profile_s* key_binding_profile;
-    char* vi_yank_buffer;  // last yanked or deleted text in modal Vi mode
 
     ic_abbreviation_entry_t* abbreviations;
     ssize_t abbreviation_count;

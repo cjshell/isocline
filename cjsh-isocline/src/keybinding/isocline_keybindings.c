@@ -28,6 +28,11 @@
   SOFTWARE.
 */
 
+/* ----------------------------------------------------------------------------
+    Key binding related public APIs and profile helpers extracted from the
+    original monolithic isocline.c translation unit.
+-----------------------------------------------------------------------------*/
+
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +45,10 @@
 #include "keybinding_specs.h"
 #include "keybindings.h"
 #include "keycodes.h"
+
+//-------------------------------------------------------------
+// Key binding helpers
+//-------------------------------------------------------------
 
 typedef struct key_action_name_entry_s {
     const char* name;
@@ -142,13 +151,18 @@ typedef struct keybinding_profile_action_spec_s {
     const char* specs;
 } keybinding_profile_action_spec_t;
 
+typedef struct keybinding_profile_binding_s {
+    ic_key_action_t action;
+    const char* specs;
+} keybinding_profile_binding_t;
+
 typedef struct ic_keybinding_profile_s {
     const char* name;
     const char* description;
     const struct ic_keybinding_profile_s* parent;
     const keybinding_profile_action_spec_t* specs;
     size_t spec_count;
-    const keybinding_profile_action_spec_t* bindings;
+    const keybinding_profile_binding_t* bindings;
     size_t binding_count;
 } keybinding_profile_t;
 
@@ -205,7 +219,7 @@ static const keybinding_profile_action_spec_t keybinding_profile_vim_spec_entrie
     {IC_KEY_ACTION_CURSOR_WORD_NEXT_OR_COMPLETE, SPEC_CURSOR_WORD_NEXT "|alt+w"},
 };
 
-static const keybinding_profile_action_spec_t keybinding_profile_vim_bindings[] = {
+static const keybinding_profile_binding_t keybinding_profile_vim_bindings[] = {
     {IC_KEY_ACTION_CURSOR_LEFT, "alt+h"},
     {IC_KEY_ACTION_CURSOR_RIGHT_OR_COMPLETE, "alt+l"},
     {IC_KEY_ACTION_CURSOR_UP, "alt+k"},
@@ -223,15 +237,9 @@ static const keybinding_profile_t keybinding_profile_vim = {
     sizeof(keybinding_profile_vim_bindings) / sizeof(keybinding_profile_vim_bindings[0]),
 };
 
-static const keybinding_profile_t keybinding_profile_vi = {
-    "vi", "Modal Vi editing (insert and normal modes)", &keybinding_profile_default, NULL, 0, NULL,
-    0,
-};
-
 static const keybinding_profile_t* const keybinding_profiles[] = {
     &keybinding_profile_default,
     &keybinding_profile_vim,
-    &keybinding_profile_vi,
 };
 
 static size_t keybinding_profile_count(void) {
@@ -322,7 +330,7 @@ static const keybinding_profile_t* keybinding_profile_lookup(const char* name) {
     }
     for (size_t i = 0; i < keybinding_profile_count(); ++i) {
         const keybinding_profile_t* profile = keybinding_profiles[i];
-        if (ic_stricmp(name, profile->name) == 0) {
+        if (profile != NULL && ic_stricmp(name, profile->name) == 0) {
             return profile;
         }
     }
@@ -395,7 +403,7 @@ static bool keybinding_profile_apply_recursive(ic_env_t* env, const keybinding_p
         return false;
     }
     for (size_t i = 0; i < profile->binding_count; ++i) {
-        const keybinding_profile_action_spec_t* binding = &profile->bindings[i];
+        const keybinding_profile_binding_t* binding = &profile->bindings[i];
         if (!keybinding_profile_bind_string(env, binding->action, binding->specs)) {
             return false;
         }
@@ -403,7 +411,14 @@ static bool keybinding_profile_apply_recursive(ic_env_t* env, const keybinding_p
     return true;
 }
 
+static bool ic_keybinding_apply_profile(ic_env_t* env, const keybinding_profile_t* profile) {
+    return keybinding_profile_apply_recursive(env, profile);
+}
+
 static void key_binding_clear_all(ic_env_t* env) {
+    if (env == NULL) {
+        return;
+    }
     env->key_binding_count = 0;
 }
 
@@ -443,9 +458,17 @@ static bool append_token(bool* first, char* buffer, size_t buflen, size_t* len, 
     return true;
 }
 
+//-------------------------------------------------------------
+// Internal helpers exposed to other modules
+//-------------------------------------------------------------
+
 ic_private const struct ic_keybinding_profile_s* ic_keybinding_profile_default_ptr(void) {
     return &keybinding_profile_default;
 }
+
+//-------------------------------------------------------------
+// Public API
+//-------------------------------------------------------------
 
 ic_public bool ic_parse_key_spec(const char* spec, ic_keycode_t* out_key) {
     if (spec == NULL || out_key == NULL) {
@@ -555,6 +578,21 @@ ic_public bool ic_parse_key_spec(const char* spec, ic_keycode_t* out_key) {
     return true;
 }
 
+ic_public bool ic_bind_key_named(const char* key_spec, const char* action_name) {
+    if (key_spec == NULL || action_name == NULL) {
+        return false;
+    }
+    ic_keycode_t key;
+    if (!ic_parse_key_spec(key_spec, &key)) {
+        return false;
+    }
+    ic_key_action_t action = ic_key_action_from_name(action_name);
+    if (action == IC_KEY_ACTION__MAX) {
+        return false;
+    }
+    return ic_bind_key(key, action);
+}
+
 ic_public bool ic_format_key_spec(ic_keycode_t key, char* buffer, size_t buflen) {
     if (buffer == NULL || buflen == 0) {
         return false;
@@ -596,6 +634,9 @@ ic_public bool ic_format_key_spec(ic_keycode_t key, char* buffer, size_t buflen)
         base_name = base_buf;
     } else if (base >= IC_KEY_F1 && base <= IC_KEY_F1 + 23) {
         unsigned number = 1U + (base - IC_KEY_F1);
+        if (number > 24) {
+            return false;
+        }
         (void)snprintf(base_buf, sizeof(base_buf), "f%u", number);
         base_name = base_buf;
     } else {
@@ -689,7 +730,7 @@ ic_public ic_key_action_t ic_key_action_from_name(const char* name) {
 }
 
 ic_public const char* ic_key_action_name(ic_key_action_t action) {
-    if (action >= IC_KEY_ACTION__MAX) {
+    if (action < IC_KEY_ACTION_NONE || action >= IC_KEY_ACTION__MAX) {
         return NULL;
     }
     for (size_t i = 0; i < key_action_name_count(); ++i) {
@@ -705,7 +746,7 @@ ic_public bool ic_bind_key(ic_keycode_t key, ic_key_action_t action) {
     if (env == NULL) {
         return false;
     }
-    if (action >= IC_KEY_ACTION__MAX) {
+    if (action < IC_KEY_ACTION_NONE || action >= IC_KEY_ACTION__MAX) {
         return false;
     }
     ssize_t index = -1;
@@ -735,7 +776,9 @@ ic_public bool ic_clear_key_binding(ic_keycode_t key) {
     for (ssize_t i = index; i < env->key_binding_count - 1; ++i) {
         env->key_bindings[i] = env->key_bindings[i + 1];
     }
-    env->key_binding_count--;
+    if (env->key_binding_count > 0) {
+        env->key_binding_count--;
+    }
     return true;
 }
 
@@ -746,7 +789,7 @@ ic_public void ic_reset_key_bindings(void) {
     }
     key_binding_clear_all(env);
     if (env->key_binding_profile != NULL) {
-        (void)keybinding_profile_apply_recursive(env, env->key_binding_profile);
+        (void)ic_keybinding_apply_profile(env, env->key_binding_profile);
     }
 }
 
@@ -791,17 +834,20 @@ ic_public bool ic_set_key_binding_profile(const char* name) {
     if (profile == NULL) {
         return false;
     }
+    if (env->key_binding_profile == profile) {
+        key_binding_clear_all(env);
+        return ic_keybinding_apply_profile(env, profile);
+    }
     const keybinding_profile_t* previous =
         (env->key_binding_profile != NULL ? env->key_binding_profile : &keybinding_profile_default);
     env->key_binding_profile = profile;
     key_binding_clear_all(env);
-    if (!keybinding_profile_apply_recursive(env, profile)) {
+    if (!ic_keybinding_apply_profile(env, profile)) {
         env->key_binding_profile = previous;
         key_binding_clear_all(env);
-        (void)keybinding_profile_apply_recursive(env, env->key_binding_profile);
+        (void)ic_keybinding_apply_profile(env, env->key_binding_profile);
         return false;
     }
-    env->vi_mode_enabled = (profile == &keybinding_profile_vi);
     return true;
 }
 

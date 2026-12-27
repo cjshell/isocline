@@ -28,12 +28,17 @@
   SOFTWARE.
 */
 
+/* ----------------------------------------------------------------------------
+    Terminal helper APIs split from the original isocline.c file.
+-----------------------------------------------------------------------------*/
+
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
 
+#include "bbcode.h"
 #include "common.h"
 #include "env.h"
 #include "env_internal.h"
@@ -136,17 +141,20 @@ ic_public void ic_mark_command_finished(int exit_status) {
     env->terminal_region_state = IC_TERMINAL_REGION_NONE;
 }
 
-ic_public bool ic_push_key_event(ic_keycode_t key) {
+ic_public void ic_term_init(void) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
-        return false;
+        return;
     }
-    if (env->plain_read_event != NULL) {
-        // The reader without the editor has no key queue. It reads the event from here.
-        *env->plain_read_event = key;
-        return true;
+    if (env->term == NULL) {
+        return;
     }
-    if (env->tty == NULL) {
+    term_start_raw(env->term);
+}
+
+ic_public bool ic_push_key_event(ic_keycode_t key) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->tty == NULL) {
         return false;
     }
     tty_code_pushback(env->tty, key);
@@ -220,18 +228,23 @@ ic_public bool ic_push_raw_input(const uint8_t* data, size_t length) {
     return tty_replay_typeahead(env->tty, data, length);
 }
 
-ic_public bool ic_read_next_key_timeout(long timeout_ms, ic_keycode_t* out_key) {
-    *out_key = IC_KEY_NONE;
+ic_public void ic_term_done(void) {
     ic_env_t* env = ic_get_env();
-    if (env == NULL || env->tty == NULL) {
-        return false;
+    if (env == NULL) {
+        return;
     }
-    return tty_read_timeout(env->tty, timeout_ms, out_key);
+    if (env->term == NULL) {
+        return;
+    }
+    term_end_raw(env->term, false);
 }
 
 ic_public void ic_term_flush(void) {
     ic_env_t* env = ic_get_env();
-    if (env == NULL || env->term == NULL) {
+    if (env == NULL) {
+        return;
+    }
+    if (env->term == NULL) {
         return;
     }
     term_flush(env->term);
@@ -239,10 +252,64 @@ ic_public void ic_term_flush(void) {
 
 ic_public void ic_term_write(const char* s) {
     ic_env_t* env = ic_get_env();
-    if (env == NULL || env->term == NULL) {
+    if (env == NULL) {
+        return;
+    }
+    if (env->term == NULL) {
         return;
     }
     term_write(env->term, s);
+}
+
+ic_public void ic_term_writeln(const char* s) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return;
+    }
+    if (env->term == NULL) {
+        return;
+    }
+    term_writeln(env->term, s);
+}
+
+ic_public void ic_term_writef(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    ic_term_vwritef(fmt, ap);
+    va_end(ap);
+}
+
+ic_public void ic_term_vwritef(const char* fmt, va_list args) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return;
+    }
+    if (env->term == NULL) {
+        return;
+    }
+    term_vwritef(env->term, fmt, args);
+}
+
+ic_public void ic_term_reset(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return;
+    }
+    if (env->term == NULL) {
+        return;
+    }
+    term_attr_reset(env->term);
+}
+
+ic_public void ic_term_style(const char* style) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL) {
+        return;
+    }
+    if (env->term == NULL || env->bbcode == NULL) {
+        return;
+    }
+    term_set_attr(env->term, bbcode_style(env->bbcode, style));
 }
 
 ic_public int ic_term_get_color_bits(void) {
@@ -259,4 +326,80 @@ ic_public void ic_term_mark_line_visible(bool visible) {
         return;
     }
     term_mark_line_visible(env->term, visible);
+}
+
+ic_public void ic_term_bold(bool enable) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    term_bold(env->term, enable);
+}
+
+ic_public void ic_term_underline(bool enable) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    term_underline(env->term, enable);
+}
+
+ic_public void ic_term_italic(bool enable) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    term_italic(env->term, enable);
+}
+
+ic_public void ic_term_reverse(bool enable) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    term_reverse(env->term, enable);
+}
+
+ic_public void ic_term_color_ansi(bool foreground, int ansi_color) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    ic_color_t color = color_from_ansi256(ansi_color);
+    if (foreground) {
+        term_color(env->term, color);
+    } else {
+        term_bgcolor(env->term, color);
+    }
+}
+
+ic_public void ic_term_color_rgb(bool foreground, uint32_t hcolor) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    ic_color_t color = ic_rgb(hcolor);
+    if (foreground) {
+        term_color(env->term, color);
+    } else {
+        term_bgcolor(env->term, color);
+    }
+}
+
+ic_public void ic_term_underline_color_ansi(int ansi_color) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    ic_color_t color = color_from_ansi256(ansi_color);
+    term_underline_color(env->term, color);
+}
+
+ic_public void ic_term_underline_color_rgb(uint32_t hcolor) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->term == NULL) {
+        return;
+    }
+    ic_color_t color = ic_rgb(hcolor);
+    term_underline_color(env->term, color);
 }

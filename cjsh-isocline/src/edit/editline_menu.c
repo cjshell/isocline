@@ -173,6 +173,10 @@ static bool edit_menu_mouse_prepare_key(ic_env_t* env, editor_t* eb, code_t key,
 static void edit_menu_mouse_finish(ic_env_t* env, editor_t* eb, bool want_scroll,
                                    bool* scroll_enabled, bool* suspended,
                                    bool* focus_reporting_added) {
+    if (scroll_enabled == NULL || suspended == NULL || focus_reporting_added == NULL) {
+        return;
+    }
+
     edit_menu_mouse_resume(env, eb, want_scroll, scroll_enabled, suspended);
     edit_disable_menu_mouse_scroll(env, *scroll_enabled);
     *scroll_enabled = false;
@@ -208,6 +212,15 @@ static void edit_menu_append_escaped_n(stringbuf_t* sb, const char* text, ssize_
     }
 }
 
+static void edit_menu_append_tag_text(stringbuf_t* sb, bool selected, const char* text) {
+    if (sb == NULL || text == NULL || text[0] == '\0') {
+        return;
+    }
+    (void)sbuf_appendf(sb, "[%s]", edit_menu_tag_style(selected));
+    edit_menu_append_escaped_n(sb, text, ic_strlen(text));
+    (void)sbuf_append(sb, "[/]");
+}
+
 static void edit_menu_append_tag_text_n(stringbuf_t* sb, bool selected, const char* text,
                                         ssize_t len) {
     if (sb == NULL || text == NULL || len <= 0) {
@@ -216,10 +229,6 @@ static void edit_menu_append_tag_text_n(stringbuf_t* sb, bool selected, const ch
     (void)sbuf_appendf(sb, "[%s]", edit_menu_tag_style(selected));
     edit_menu_append_escaped_n(sb, text, len);
     (void)sbuf_append(sb, "[/]");
-}
-
-static void edit_menu_append_tag_text(stringbuf_t* sb, bool selected, const char* text) {
-    edit_menu_append_tag_text_n(sb, selected, text, ic_strlen(text));
 }
 
 static bool edit_menu_should_syntax_highlight_item_ex(const ic_env_t* env, bool selected,
@@ -417,6 +426,9 @@ static void edit_menu_append_attr_slice(stringbuf_t* sb, const char* text, ssize
 
 static char* edit_menu_plain_text(alloc_t* mem, bbcode_t* bbcode, const char* text, ssize_t len,
                                   bool parse_bbcode) {
+    if (mem == NULL || text == NULL) {
+        return NULL;
+    }
     if (len < 0) {
         len = ic_strlen(text);
     }
@@ -464,59 +476,6 @@ static bool edit_menu_is_line_break_at(const char* text, ssize_t len, ssize_t po
     return false;
 }
 
-// Highlight `text` (len bytes, zero-terminated) with the visible range [start, end), and
-// remember the result for the menu session. Returns NULL when no editor or memory exists.
-static const attr_t* edit_menu_cached_highlight(ic_env_t* env, const char* text, ssize_t len,
-                                                ssize_t start, ssize_t end) {
-    editor_t* eb = env->current_editor;
-    // Long texts bypass the cache: 128 copies of a large input would use too much memory.
-    if (eb == NULL || text == NULL || len <= 0 || len > 4096) {
-        return NULL;
-    }
-    for (ssize_t i = 0; i < eb->highlight_cache_count; i++) {
-        const edit_highlight_cache_entry_t* entry = &eb->highlight_cache[i];
-        if (entry->len == len && entry->start == start && entry->end == end &&
-            memcmp(entry->text, text, (size_t)len) == 0) {
-            return entry->attrs;
-        }
-    }
-    if (eb->highlight_cache == NULL) {
-        eb->highlight_cache =
-            mem_zalloc_tp_n(eb->mem, edit_highlight_cache_entry_t, EDIT_HIGHLIGHT_CACHE_MAX);
-        if (eb->highlight_cache == NULL) {
-            return NULL;
-        }
-    }
-    if (eb->highlight_cache_count >= EDIT_HIGHLIGHT_CACHE_MAX) {
-        edit_highlight_cache_clear(eb);
-    }
-    attrbuf_t* attrs = attrbuf_new(env->mem);
-    char* copy = mem_strndup(eb->mem, text, len);
-    attr_t* stored = mem_malloc_tp_n(eb->mem, attr_t, len);
-    const attr_t* attr_data = NULL;
-    if (attrs != NULL && copy != NULL && stored != NULL) {
-        highlight(env->mem, env->bbcode, text, attrs, env->highlighter, env->highlighter_arg, start,
-                  end);
-        attr_data = attrbuf_attrs(attrs, len);
-    }
-    if (attr_data == NULL) {
-        attrbuf_free(attrs);
-        mem_free(eb->mem, copy);
-        mem_free(eb->mem, stored);
-        return NULL;
-    }
-    // attr_data points into attrs: copy before the buffer is freed.
-    memcpy(stored, attr_data, (size_t)len * sizeof(attr_t));
-    attrbuf_free(attrs);
-    edit_highlight_cache_entry_t* entry = &eb->highlight_cache[eb->highlight_cache_count++];
-    entry->text = copy;
-    entry->len = len;
-    entry->start = start;
-    entry->end = end;
-    entry->attrs = stored;
-    return stored;
-}
-
 static void edit_menu_append_syntax_highlighted_plain(ic_env_t* env, stringbuf_t* sb,
                                                       const char* text, ssize_t len,
                                                       ssize_t match_pos, ssize_t match_len,
@@ -526,12 +485,6 @@ static void edit_menu_append_syntax_highlighted_plain(ic_env_t* env, stringbuf_t
         return;
     }
 
-    const attr_t* cached = edit_menu_cached_highlight(env, text, len, 0, -1);
-    if (cached != NULL) {
-        edit_menu_append_attr_slice(sb, text, len, cached, 0, len, match_pos, match_len, selected,
-                                    highlight_match, newline_indent);
-        return;
-    }
     attrbuf_t* attrs = attrbuf_new(env->mem);
     if (attrs == NULL) {
         edit_menu_append_escaped_n(sb, text, len);
@@ -637,13 +590,9 @@ static bool edit_menu_append_completion_syntax_highlighted_text(
 
     const ssize_t accepted_len = sbuf_len(accepted);
     const char* accepted_text = sbuf_string(accepted);
-    const attr_t* attr_data = edit_menu_cached_highlight(env, accepted_text, accepted_len,
-                                                         attr_start, attr_start + plain_len);
-    if (attr_data == NULL) {
-        highlight(env->mem, env->bbcode, accepted_text, attrs, env->highlighter,
-                  env->highlighter_arg, attr_start, attr_start + plain_len);
-        attr_data = attrbuf_attrs(attrs, accepted_len);
-    }
+    highlight(env->mem, env->bbcode, accepted_text, attrs, env->highlighter, env->highlighter_arg,
+              attr_start, attr_start + plain_len);
+    const attr_t* attr_data = attrbuf_attrs(attrs, accepted_len);
     if (attr_data != NULL) {
         edit_menu_append_attr_slice(sb, plain, plain_len, attr_data, attr_start, accepted_len,
                                     match_pos, match_len, selected, highlight_match,
@@ -668,8 +617,6 @@ static edit_menu_session_t edit_menu_begin(ic_env_t* env, editor_t* eb, const ch
 
     editor_undo_capture(eb);
     eb->disable_undo = true;
-    eb->main_key_dispatch = false;  // the menu owns its redraws
-    edit_highlight_cache_clear(eb);
     session.old_hint = ic_enable_hint(false);
     session.old_highlight = ic_enable_highlight(true);
     (void)ic_enable_highlight(session.old_highlight);
@@ -718,7 +665,6 @@ static void edit_menu_finish(ic_env_t* env, editor_t* eb, edit_menu_session_t* s
 
     edit_scrollbar_release(env, eb, &session->scrollbar);
     sbuf_clear(eb->extra);
-    edit_highlight_cache_clear(eb);
     eb->disable_undo = false;
     if (restore_undo) {
         editor_undo_restore(eb, false);
@@ -1168,7 +1114,11 @@ typedef struct edit_menu_preview_s {
 } edit_menu_preview_t;
 
 static void edit_menu_finish_preview(stringbuf_t* preview, const char* suffix) {
-    edit_menu_append_tag_text(preview, true, suffix);
+    if (suffix != NULL && suffix[0] != '\0') {
+        (void)sbuf_appendf(preview, "[%s]", edit_menu_tag_style(true));
+        edit_menu_append_escaped_n(preview, suffix, ic_strlen(suffix));
+        (void)sbuf_append(preview, "[/]");
+    }
     (void)sbuf_append(preview, "[/ic-menu-selected]\n");
 }
 
@@ -1301,33 +1251,41 @@ static void edit_menu_append_highlighted_prefix(stringbuf_t* sb, const char* dis
         return;
     }
 
-    if (highlight && match_len > 0 && match_pos >= 0 && match_pos < visible_len) {
-        if (match_pos > 0) {
-            edit_menu_append_escaped_n(sb, display, match_pos);
+    if (highlight && match_len > 0 && match_pos >= 0) {
+        if (match_pos < 0) {
+            match_pos = 0;
         }
-
-        if (match_pos + match_len > entry_len) {
-            match_len = entry_len - match_pos;
-        }
-        if (match_pos + match_len > visible_len) {
-            match_len = visible_len - match_pos;
-        }
-
-        if (match_len > 0) {
-            if (selected) {
-                (void)sbuf_append(sb, "[u]");
-            } else {
-                (void)sbuf_append(sb, "[u ic-emphasis]");
+        if (match_pos < visible_len) {
+            if (match_pos > 0) {
+                ssize_t prefix_len = (match_pos <= visible_len ? match_pos : visible_len);
+                edit_menu_append_escaped_n(sb, display, prefix_len);
             }
-            edit_menu_append_escaped_n(sb, display + match_pos, match_len);
-            (void)sbuf_append(sb, "[/u]");
-        }
 
-        ssize_t suffix_start = match_pos + match_len;
-        if (suffix_start < visible_len) {
-            edit_menu_append_escaped_n(sb, display + suffix_start, visible_len - suffix_start);
+            if (match_len > 0) {
+                if (match_pos + match_len > entry_len) {
+                    match_len = entry_len - match_pos;
+                }
+                if (match_pos + match_len > visible_len) {
+                    match_len = visible_len - match_pos;
+                }
+            }
+
+            if (match_len > 0) {
+                if (selected) {
+                    (void)sbuf_append(sb, "[u]");
+                } else {
+                    (void)sbuf_append(sb, "[u ic-emphasis]");
+                }
+                edit_menu_append_escaped_n(sb, display + match_pos, match_len);
+                (void)sbuf_append(sb, "[/u]");
+            }
+
+            ssize_t suffix_start = match_pos + match_len;
+            if (suffix_start < visible_len) {
+                edit_menu_append_escaped_n(sb, display + suffix_start, visible_len - suffix_start);
+            }
+            return;
         }
-        return;
     }
 
     edit_menu_append_escaped_n(sb, display, visible_len);
@@ -1515,9 +1473,6 @@ static edit_menu_input_t edit_menu_handle_input(ic_env_t* env, editor_t* eb, cod
         }
     } else if (key == KEY_DEL) {
         edit_delete_char(env, eb);
-        return EDIT_MENU_INPUT_QUERY;
-    } else if (key == KEY_CTRL_U) {
-        edit_delete_to_start_of_line(env, eb);
         return EDIT_MENU_INPUT_QUERY;
     } else {
         char chr;

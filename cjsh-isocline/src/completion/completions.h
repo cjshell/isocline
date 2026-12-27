@@ -35,6 +35,9 @@
 #include "isocline.h"
 #include "stringbuf.h"
 
+//-------------------------------------------------------------
+// Completions
+//-------------------------------------------------------------
 #define IC_MAX_COMPLETIONS_TO_SHOW (10000)
 #define IC_MAX_COMPLETIONS_TO_TRY (IC_MAX_COMPLETIONS_TO_SHOW)
 
@@ -61,6 +64,7 @@ ic_private ssize_t completions_generate(struct ic_env_s* env, completions_t* cms
                                         ssize_t pos, ssize_t max);
 ic_private ssize_t completions_generate_hint(struct ic_env_s* env, completions_t* cms,
                                              const char* input, ssize_t pos, ssize_t max);
+ic_private void completions_sort(completions_t* cms);
 ic_private void completions_set_completer(completions_t* cms, ic_completer_fun_t* completer,
                                           void* arg);
 ic_private const char* completions_get_display(completions_t* cms, ssize_t index,
@@ -80,6 +84,9 @@ ic_private ssize_t completions_apply(completions_t* cms, ssize_t index, stringbu
 ic_private ssize_t completions_apply_longest_prefix(completions_t* cms, stringbuf_t* sbuf,
                                                     ssize_t pos);
 
+//-------------------------------------------------------------
+// Completion environment
+//-------------------------------------------------------------
 typedef bool(ic_completion_fun_t)(ic_env_t* env, void* funenv, const char* replacement,
                                   const char* display, const char* help, long delete_before,
                                   long delete_after);

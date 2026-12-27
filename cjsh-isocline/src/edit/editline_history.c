@@ -28,8 +28,11 @@
   SOFTWARE.
 */
 
+//-------------------------------------------------------------
 // History search: this file is included in editline.c
+//-------------------------------------------------------------
 
+// Helper function to clear history preview
 static void edit_clear_history_preview(editor_t* eb) {
     if (eb == NULL) {
         return;
@@ -55,9 +58,20 @@ static bool history_search_extract_preview_key(const char* query, char* key_buf,
 
     bool found = false;
     const char* cursor = query;
-    const char* token_start = NULL;
-    size_t token_len = 0;
-    while (ic_fuzzy_next_token(&cursor, &token_start, &token_len)) {
+    while (*cursor != '\0') {
+        while (*cursor == ' ' || *cursor == '\t') {
+            cursor++;
+        }
+        if (*cursor == '\0') {
+            break;
+        }
+
+        const char* token_start = cursor;
+        while (*cursor != '\0' && *cursor != ' ' && *cursor != '\t') {
+            cursor++;
+        }
+
+        size_t token_len = (size_t)(cursor - token_start);
         if (token_len < 3) {
             continue;
         }
@@ -84,16 +98,35 @@ static bool history_search_has_valid_metadata_tag(const char* query) {
     }
 
     const char* cursor = query;
-    const char* token_start = NULL;
-    size_t token_len = 0;
-    while (ic_fuzzy_next_token(&cursor, &token_start, &token_len)) {
+    while (*cursor != '\0') {
+        while (*cursor == ' ' || *cursor == '\t') {
+            cursor++;
+        }
+        if (*cursor == '\0') {
+            break;
+        }
+
+        const char* token_start = cursor;
+        while (*cursor != '\0' && *cursor != ' ' && *cursor != '\t') {
+            cursor++;
+        }
+
+        size_t token_len = (size_t)(cursor - token_start);
         if (token_len < 3) {
             continue;
         }
 
         for (size_t i = 1; i + 1 < token_len; ++i) {
             if (token_start[i] == ':' && token_start[i + 1] == ':') {
-                if (memchr(token_start, '=', i) == NULL) {
+                bool valid_key = true;
+                for (size_t j = 0; j < i; ++j) {
+                    char c = token_start[j];
+                    if (c == ' ' || c == '\t' || c == '=') {
+                        valid_key = false;
+                        break;
+                    }
+                }
+                if (valid_key) {
                     return true;
                 }
             }
@@ -108,6 +141,10 @@ static const char k_history_search_exit_code_key[] = "code";
 static const char k_history_search_exit_code_legacy_key[] = "exit_code";
 
 static const char* history_search_entry_exit_code(const history_entry_t* entry) {
+    if (entry == NULL) {
+        return NULL;
+    }
+
     const char* exit_code = history_entry_get_metadata(entry, k_history_search_exit_code_key);
     if (exit_code == NULL || exit_code[0] == '\0') {
         exit_code = history_entry_get_metadata(entry, k_history_search_exit_code_legacy_key);
@@ -431,6 +468,9 @@ static int history_search_compare_text(const char* left, const char* right) {
 
 static int history_search_compare_recent(const history_match_t* left,
                                          const history_match_t* right) {
+    if (left == NULL || right == NULL) {
+        return 0;
+    }
     if (left->hidx < right->hidx) {
         return -1;
     }
@@ -490,6 +530,10 @@ static int history_search_compare_matches_for_sort(const void* left_ptr, const v
     const history_match_t* right = (const history_match_t*)right_ptr;
     const history_search_match_sort_context_t* ctx = g_history_search_match_sort_context;
 
+    if (ctx == NULL || left == NULL || right == NULL) {
+        return 0;
+    }
+
     const history_entry_t* left_entry = history_snapshot_get(ctx->snap, left->hidx);
     const history_entry_t* right_entry = history_snapshot_get(ctx->snap, right->hidx);
     int cmp = 0;
@@ -522,12 +566,6 @@ static int history_search_compare_matches_for_sort(const void* left_ptr, const v
     return history_search_compare_recent(left, right);
 }
 
-static int history_search_compare_recent_only(const void* left_ptr, const void* right_ptr) {
-    const history_match_t* left = (const history_match_t*)left_ptr;
-    const history_match_t* right = (const history_match_t*)right_ptr;
-    return history_search_compare_recent(left, right);
-}
-
 static void history_search_sort_matches(const history_snapshot_t* snap, history_match_t* matches,
                                         ssize_t match_count, ic_history_search_sort_t sort,
                                         const char* metadata_key) {
@@ -537,20 +575,6 @@ static void history_search_sort_matches(const history_snapshot_t* snap, history_
     if (history_search_sort_is_metadata(sort) &&
         (metadata_key == NULL || metadata_key[0] == '\0')) {
         sort = IC_HISTORY_SEARCH_SORT_RECENT;
-    }
-    if (sort == IC_HISTORY_SEARCH_SORT_RECENT) {
-        bool already_sorted = true;
-        for (ssize_t i = 1; i < match_count; ++i) {
-            if (matches[i - 1].hidx > matches[i].hidx) {
-                already_sorted = false;
-                break;
-            }
-        }
-        if (!already_sorted) {
-            qsort(matches, (size_t)match_count, sizeof(history_match_t),
-                  history_search_compare_recent_only);
-        }
-        return;
     }
 
     history_search_match_sort_context_t ctx = {
@@ -674,6 +698,9 @@ static bool history_search_sort_choices_append(ic_env_t* env,
                                                ssize_t* choice_count, ssize_t* choice_capacity,
                                                ic_history_search_sort_t sort,
                                                const char* metadata_key) {
+    if (env == NULL || choices == NULL || choice_count == NULL || choice_capacity == NULL) {
+        return false;
+    }
     if (*choice_count >= *choice_capacity) {
         ssize_t new_capacity = (*choice_capacity == 0 ? 8 : *choice_capacity * 2);
         history_search_sort_choice_t* resized =
@@ -729,6 +756,10 @@ static bool history_search_sort_choices_add_entry_metadata(ic_env_t* env,
 
 static bool history_search_set_session_sort_key(ic_env_t* env, char** sort_key,
                                                 const char* metadata_key) {
+    if (env == NULL || sort_key == NULL) {
+        return false;
+    }
+
     char* key_copy = NULL;
     if (metadata_key != NULL && metadata_key[0] != '\0') {
         key_copy = mem_strdup(env->mem, metadata_key);
@@ -745,6 +776,10 @@ static bool history_search_set_session_sort_key(ic_env_t* env, char** sort_key,
 static bool history_search_cycle_sort(ic_env_t* env, const history_snapshot_t* snap,
                                       const history_match_t* matches, ssize_t match_count,
                                       ic_history_search_sort_t* sort, char** sort_key) {
+    if (env == NULL || snap == NULL || sort == NULL || sort_key == NULL) {
+        return false;
+    }
+
     history_search_sort_choice_t* choices = NULL;
     ssize_t choice_count = 0;
     ssize_t choice_capacity = 0;
@@ -1013,9 +1048,8 @@ static void edit_yank_last_arg(ic_env_t* env, editor_t* eb) {
         return;
     }
 
-    // Reuse the Up/Down snapshot: it reloads only when the history changed.
-    history_snapshot_t* snap = &eb->history_snapshot;
-    if (!history_snapshot_refresh(env->history, snap, true)) {
+    history_snapshot_t snap = {0};
+    if (!history_snapshot_load(env->history, &snap, false)) {
         term_beep(env->term);
         return;
     }
@@ -1029,9 +1063,9 @@ static void edit_yank_last_arg(ic_env_t* env, editor_t* eb) {
 
     char* last_word = NULL;
     ssize_t found_history_idx = -1;
-    const ssize_t total_history = history_snapshot_count(snap);
+    const ssize_t total_history = history_snapshot_count(&snap);
     for (ssize_t idx = start_history_idx; idx < total_history; ++idx) {
-        const history_entry_t* entry = history_snapshot_get(snap, idx);
+        const history_entry_t* entry = history_snapshot_get(&snap, idx);
         if (entry == NULL || entry->command == NULL || entry->command[0] == '\0') {
             continue;
         }
@@ -1043,6 +1077,7 @@ static void edit_yank_last_arg(ic_env_t* env, editor_t* eb) {
         mem_free(env->mem, last_word);
         last_word = NULL;
     }
+    history_snapshot_free(env->history, &snap);
 
     if (last_word == NULL || found_history_idx < 0) {
         mem_free(env->mem, last_word);
@@ -1099,18 +1134,16 @@ static const char* const k_history_menu_footer =
     "[ic-diminish](↑↓/wheel:navigate shift+↑/↓:page enter:run tab:edit alt+c:case "
     "alt+d:directory alt+n:nested alt+p:parents alt+s:sort ctrl+j:resize esc:cancel)[/]";
 
-static bool edit_key_is_burst_edit(code_t c);
-
 static void edit_history_fuzzy_search(ic_env_t* env, editor_t* eb, char* initial) {
-    // Share the Up/Down snapshot: reopening the search reuses it while the history is unchanged.
-    history_snapshot_t* snap = &eb->history_snapshot;
-    if (!history_snapshot_refresh(env->history, snap, true)) {
+    history_snapshot_t snap = {0};
+    if (!history_snapshot_load(env->history, &snap, true)) {
         term_beep(env->term);
         return;
     }
 
-    if (history_snapshot_count(snap) <= 0 && !history_directory_is_enabled(env->history)) {
+    if (history_snapshot_count(&snap) <= 0 && !history_directory_is_enabled(env->history)) {
         term_beep(env->term);
+        history_snapshot_free(env->history, &snap);
         return;
     }
 
@@ -1118,7 +1151,7 @@ static void edit_history_fuzzy_search(ic_env_t* env, editor_t* eb, char* initial
     bool has_live_input = original_modified;
     if (!has_live_input) {
         const char* current_input = sbuf_string(eb->input);
-        const history_entry_t* scratch_entry = history_snapshot_get(snap, 0);
+        const history_entry_t* scratch_entry = history_snapshot_get(&snap, 0);
         has_live_input =
             (current_input != NULL && current_input[0] != '\0' && scratch_entry != NULL &&
              scratch_entry->command != NULL && strcmp(current_input, scratch_entry->command) == 0);
@@ -1130,6 +1163,7 @@ static void edit_history_fuzzy_search(ic_env_t* env, editor_t* eb, char* initial
     history_match_t* matches =
         (history_match_t*)mem_zalloc_tp_n(env->mem, history_match_t, MAX_FUZZY_RESULTS);
     if (matches == NULL) {
+        history_snapshot_free(env->history, &snap);
         term_beep(env->term);
         edit_menu_finish(env, eb, &menu_session, false, false);
         return;
@@ -1175,8 +1209,8 @@ again:;
     last_max_scroll = 0;
     last_status_rows = 1;
 
-    if (!history_snapshot_is_current(env->history, snap)) {
-        (void)history_snapshot_load(env->history, snap, true);
+    if (!history_snapshot_is_current(env->history, &snap)) {
+        (void)history_snapshot_load(env->history, &snap, true);
         matches_dirty = true;
     }
     const char* scope_label = history_directory_is_enabled(env->history) ? "directory" : "all";
@@ -1213,17 +1247,17 @@ again:;
 
         if (matches_dirty) {
             showing_all_due_to_no_matches = false;
-            (void)history_snapshot_fuzzy_search(env->history, snap, query ? query : "", matches,
+            (void)history_snapshot_fuzzy_search(env->history, &snap, query ? query : "", matches,
                                                 MAX_FUZZY_RESULTS, &match_count,
                                                 &metadata_filter_applied, session_case_sensitive);
-            if (snap->had_pending) {
+            if (snap.had_pending) {
                 history_search_remove_scratch_match(matches, &match_count);
             }
             if (match_count == 0 && query != NULL && query[0] != '\0' && !metadata_filter_applied) {
-                (void)history_snapshot_fuzzy_search(env->history, snap, "", matches,
+                (void)history_snapshot_fuzzy_search(env->history, &snap, "", matches,
                                                     MAX_FUZZY_RESULTS, &match_count, NULL,
                                                     session_case_sensitive);
-                if (snap->had_pending) {
+                if (snap.had_pending) {
                     history_search_remove_scratch_match(matches, &match_count);
                 }
                 showing_all_due_to_no_matches = true;
@@ -1233,7 +1267,7 @@ again:;
         }
     }
     if (sort_dirty) {
-        history_search_sort_matches(snap, matches, match_count, session_sort, session_sort_key);
+        history_search_sort_matches(&snap, matches, match_count, session_sort, session_sort_key);
         sort_dirty = false;
     }
 
@@ -1257,18 +1291,37 @@ again:;
         stringbuf_t* metadata_suffix_buffer = sbuf_new(env->mem);
         stringbuf_t* selected_preview = NULL;
 
-        char title[96] = "History";
         if (showing_all_due_to_no_matches) {
-            (void)snprintf(title, sizeof(title), "No matches - showing available history");
+            (void)sbuf_appendf(eb->extra,
+                               "[ic-info]No matches - showing available history - "
+                               "case %s - scope %s - nested %s - parents %s - sort %s%s[/]\n",
+                               session_case_sensitive ? "sensitive" : "insensitive", scope_label,
+                               nested_label, parents_label, sort_label, mouse_suffix);
         } else if (is_filtered) {
-            (void)snprintf(title, sizeof(title), "%zd match%s found%s", match_count,
-                           match_count == 1 ? "" : "es",
-                           metadata_filter_applied ? " (metadata filter)" : "");
+            if (metadata_filter_applied) {
+                (void)sbuf_appendf(eb->extra,
+                                   "[ic-info]%zd match%s found (metadata filter) - case %s - scope "
+                                   "%s - nested %s - parents %s - sort %s%s[/]\n",
+                                   match_count, match_count == 1 ? "" : "es",
+                                   session_case_sensitive ? "sensitive" : "insensitive",
+                                   scope_label, nested_label, parents_label, sort_label,
+                                   mouse_suffix);
+            } else {
+                (void)sbuf_appendf(eb->extra,
+                                   "[ic-info]%zd match%s found - case %s - scope %s - nested %s - "
+                                   "parents %s - sort %s%s[/]\n",
+                                   match_count, match_count == 1 ? "" : "es",
+                                   session_case_sensitive ? "sensitive" : "insensitive",
+                                   scope_label, nested_label, parents_label, sort_label,
+                                   mouse_suffix);
+            }
+        } else {
+            (void)sbuf_appendf(
+                eb->extra,
+                "[ic-info]History - case %s - scope %s - nested %s - parents %s - sort %s%s[/]\n",
+                session_case_sensitive ? "sensitive" : "insensitive", scope_label, nested_label,
+                parents_label, sort_label, mouse_suffix);
         }
-        (void)sbuf_appendf(
-            eb->extra, "[ic-info]%s - case %s - scope %s - nested %s - parents %s - sort %s%s[/]\n",
-            title, session_case_sensitive ? "sensitive" : "insensitive", scope_label, nested_label,
-            parents_label, sort_label, mouse_suffix);
 
         const bool show_empty_selection = (has_live_input && selected_idx < 0);
         if (show_empty_selection) {
@@ -1287,7 +1340,7 @@ again:;
         bool selected_has_expanded_metadata = false;
         if ((env->history_preview_lines > 0 || env->history_tag_expansion) && selected_idx >= 0) {
             const history_entry_t* selected_entry =
-                history_snapshot_get(snap, matches[selected_idx].hidx);
+                history_snapshot_get(&snap, matches[selected_idx].hidx);
             if (selected_entry != NULL && selected_entry->command != NULL) {
                 ssize_t command_columns = content_width - 2;
                 if (env->history_tag_expansion) {
@@ -1342,7 +1395,7 @@ again:;
                 break;
             }
 
-            const history_entry_t* entry = history_snapshot_get(snap, matches[match_idx].hidx);
+            const history_entry_t* entry = history_snapshot_get(&snap, matches[match_idx].hidx);
             if (entry == NULL || entry->command == NULL) {
                 continue;
             }
@@ -1408,12 +1461,19 @@ again:;
         sbuf_free(selected_preview);
     } else {
         scroll_offset = 0;
-        (void)sbuf_appendf(
-            eb->extra, "[ic-info]%s - case %s - scope %s - nested %s - parents %s - sort %s%s[/]\n",
-            metadata_filter_applied ? "No history entries matched metadata filters"
-                                    : "No matches found",
-            session_case_sensitive ? "sensitive" : "insensitive", scope_label, nested_label,
-            parents_label, sort_label, mouse_suffix);
+        if (metadata_filter_applied) {
+            (void)sbuf_appendf(eb->extra,
+                               "[ic-info]No history entries matched metadata filters - case %s - "
+                               "scope %s - nested %s - parents %s - sort %s%s[/]\n",
+                               session_case_sensitive ? "sensitive" : "insensitive", scope_label,
+                               nested_label, parents_label, sort_label, mouse_suffix);
+        } else {
+            (void)sbuf_appendf(eb->extra,
+                               "[ic-info]No matches found - case %s - scope %s - nested %s - "
+                               "parents %s - sort %s%s[/]\n",
+                               session_case_sensitive ? "sensitive" : "insensitive", scope_label,
+                               nested_label, parents_label, sort_label, mouse_suffix);
+        }
         if (has_live_input && selected_idx < 0) {
             history_search_append_empty_selection(env, eb);
         }
@@ -1425,7 +1485,7 @@ again:;
 
     edit_menu_refresh(env, eb, &menu_session);
 
-    code_t c = KEY_NONE;
+    code_t c;
     if (!edit_menu_read_event(env, eb, &menu_session, &c, &scroll_offset, &selected_idx,
                               match_count, (has_live_input ? -1 : 0))) {
         goto again;
@@ -1444,6 +1504,7 @@ again:;
     }
 
     if (c == KEY_ESC || c == KEY_BELL || c == KEY_CTRL_C) {
+        history_snapshot_free(env->history, &snap);
         mem_free(env->mem, matches);
         mem_free(env->mem, session_sort_key);
         (void)history_enable_directory(env->history, original_directory);
@@ -1456,7 +1517,7 @@ again:;
         const bool restore_live_input = (has_live_input && selected_idx < 0);
         if (match_count > 0 && selected_idx >= 0 && selected_idx < match_count) {
             const history_entry_t* selected =
-                history_snapshot_get(snap, matches[selected_idx].hidx);
+                history_snapshot_get(&snap, matches[selected_idx].hidx);
             if (selected != NULL && selected->command != NULL) {
                 editor_undo_forget(eb);
                 sbuf_replace(eb->input, selected->command);
@@ -1466,6 +1527,7 @@ again:;
                 eb->history_idx = matches[selected_idx].hidx;
             }
         }
+        history_snapshot_free(env->history, &snap);
         mem_free(env->mem, matches);
         mem_free(env->mem, session_sort_key);
         if (history_directory_is_enabled(env->history) != original_directory ||
@@ -1505,7 +1567,7 @@ again:;
         goto again;
     }
     if ((KEY_MODS(c) & KEY_MOD_ALT) && (key_no_mods == 's' || key_no_mods == 'S')) {
-        if (history_search_cycle_sort(env, snap, matches, match_count, &session_sort,
+        if (history_search_cycle_sort(env, &snap, matches, match_count, &session_sort,
                                       &session_sort_key)) {
             selected_idx = (has_live_input ? -1 : 0);
             scroll_offset = 0;
@@ -1520,25 +1582,6 @@ again:;
         &selected_idx, &session_case_sensitive, has_live_input);
     if (change == EDIT_MENU_INPUT_QUERY) {
         selected_idx = has_live_input ? -1 : 0;
-        // Drain queued text and backspace keys so one search and redraw covers a typed burst.
-        while (tty_input_pending(env->tty)) {
-            code_t next_c = KEY_NONE;
-            if (!edit_menu_read_key(env, eb, &next_c)) {
-                break;
-            }
-            if (edit_key_is_burst_edit(next_c)) {
-                const edit_menu_input_t next_change =
-                    edit_menu_handle_input(env, eb, next_c, &menu_session, match_count,
-                                           last_display_count, last_max_scroll, &scroll_offset,
-                                           &selected_idx, &session_case_sensitive, has_live_input);
-                if (next_change == EDIT_MENU_INPUT_QUERY) {
-                    selected_idx = has_live_input ? -1 : 0;
-                    continue;
-                }
-            }
-            tty_code_pushback(env->tty, next_c);
-            break;
-        }
     }
     if (change == EDIT_MENU_INPUT_QUERY || change == EDIT_MENU_INPUT_CASE) {
         matches_dirty = true;

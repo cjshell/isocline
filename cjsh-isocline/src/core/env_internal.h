@@ -33,6 +33,10 @@
 
 #include "common.h"
 
+struct ic_env_s;
+
+typedef struct ic_env_s ic_env_t;
+
 ic_private alloc_t ic_default_allocator(void);
 
 // Shared helper used by the environment initializer and public setters

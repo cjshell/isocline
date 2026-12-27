@@ -41,6 +41,10 @@
 #include "isocline.h"
 #include "stringbuf.h"
 
+//-------------------------------------------------------------
+// Completions
+//-------------------------------------------------------------
+
 typedef struct completion_s {
     const char* replacement;
     const char* display;
@@ -93,7 +97,7 @@ ic_private void completions_free(completions_t* cms) {
         cms->count = 0;
         cms->len = 0;
     }
-    mem_free(cms->mem, cms);
+    mem_free(cms->mem, cms);  // free ourselves
 }
 
 // Escape bbcode markup and replace C0, DEL, and UTF-8 C1 controls so outside text
@@ -342,7 +346,7 @@ ic_private bool completions_add(completions_t* cms, const char* replacement, con
 }
 
 static completion_t* completions_get(completions_t* cms, ssize_t index) {
-    if (index < 0 || index >= cms->count) {
+    if (index < 0 || cms->count <= 0 || index >= cms->count) {
         return NULL;
     }
     return &cms->elems[index];
@@ -389,7 +393,7 @@ ic_private bool completions_all_sources_equal(completions_t* cms, const char* so
     }
     for (ssize_t i = 0; i < cms->count; ++i) {
         completion_t* cm = completions_get(cms, i);
-        if (cm->source == NULL) {
+        if (cm == NULL || cm->source == NULL) {
             return false;
         }
         if (strcmp(cm->source, source) != 0) {
@@ -537,6 +541,10 @@ ic_public const char* ic_completion_input(ic_completion_env_t* cenv, long* curso
     return cenv->input;
 }
 
+ic_public void* ic_completion_arg(const ic_completion_env_t* cenv) {
+    return (cenv == NULL ? NULL : cenv->env->completions->completer_arg);
+}
+
 ic_public bool ic_completion_is_hint(const ic_completion_env_t* cenv) {
     return cenv != NULL && cenv->is_hint;
 }
@@ -617,6 +625,13 @@ ic_private ssize_t completions_apply(completions_t* cms, ssize_t index, stringbu
                                      ssize_t pos) {
     completion_t* cm = completions_get(cms, index);
     return completion_apply(cm, sbuf, pos);
+}
+
+ic_private void completions_sort(completions_t* cms) {
+    if (cms == NULL) {
+        return;
+    }
+    // preserve insertion order; intentionally no sorting
 }
 
 #define IC_MAX_PREFIX (256)
@@ -766,6 +781,24 @@ ic_private ssize_t completions_apply_longest_prefix(completions_t* cms, stringbu
     return newpos;
 }
 
+//-------------------------------------------------------------
+// Completer functions
+//-------------------------------------------------------------
+
+ic_public bool ic_add_completions(ic_completion_env_t* cenv, const char* prefix,
+                                  const char** completions) {
+    for (const char** pc = completions; *pc != NULL; pc++) {
+        if (ic_istarts_with(*pc, prefix) && (!ic_add_completion_ex(cenv, *pc, NULL, NULL))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+ic_public bool ic_add_completion(ic_completion_env_t* cenv, const char* replacement) {
+    return ic_add_completion_ex(cenv, replacement, NULL, NULL);
+}
+
 ic_public bool ic_add_completion_ex(ic_completion_env_t* cenv, const char* replacement,
                                     const char* display, const char* help) {
     return ic_add_completion_prim(cenv, replacement, display, help, 0, 0);
@@ -819,6 +852,7 @@ static ssize_t completions_generate_internal(struct ic_env_s* env, completions_t
         return 0;
     }
 
+    // set up env
     ic_completion_env_t cenv;
     cenv.env = env;
     cenv.is_hint = is_hint;
@@ -839,8 +873,10 @@ static ssize_t completions_generate_internal(struct ic_env_s* env, completions_t
     cms->input = mem_strdup(cms->mem, input);
     cms->input_pos = pos;
 
+    // and complete
     cms->completer(&cenv, prefix);
 
+    // restore
     if (prefix_alloc != NULL) {
         mem_free(cms->mem, prefix_alloc);
     }
@@ -865,8 +901,12 @@ ic_private ssize_t completions_generate_hint(struct ic_env_s* env, completions_t
     return completions_generate_internal(env, cms, input, pos, max, true);
 }
 
-// The default completer when no completer is set
+// The default completer is no completion is set
 static void default_filename_completer(ic_completion_env_t* cenv, const char* prefix) {
+#ifdef _WIN32
+    const char sep = '\\';
+#else
     const char sep = '/';
+#endif
     ic_complete_filename(cenv, prefix, sep, ".", NULL);
 }

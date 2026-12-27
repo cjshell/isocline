@@ -44,11 +44,17 @@
 #include "stringbuf.h"
 #include "tty.h"
 
+#if defined(_WIN32)
+#include <windows.h>
+#define STDOUT_FILENO 1
+#define STDERR_FILENO 2
+#else
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <linux/kd.h>
+#endif
 #endif
 
 #define IC_CSI "\x1B["
@@ -66,6 +72,7 @@ typedef enum palette_e {
     ANSIRGB      // direct rgb colors supported (ESC[38;2;<r>;<g>;<b>m)
 } palette_t;
 
+// The terminal screen
 struct term_s {
     int fd_out;                 // output handle
     ssize_t width;              // screen column width
@@ -85,6 +92,16 @@ struct term_s {
     bool cursor_at_line_start;  // tracked cursor position relative to current line start
     tty_t* tty;                 // used on posix to get the cursor position
     alloc_t* mem;               // allocator
+#ifdef _WIN32
+    HANDLE hcon;             // output console handler
+    WORD hcon_default_attr;  // default text attributes
+    WORD hcon_orig_attr;     // original text attributes
+    DWORD hcon_orig_mode;    // original console mode
+    DWORD hcon_mode;         // used console mode
+    UINT hcon_orig_cp;       // original console code-page (locale)
+    COORD hcon_save_cursor;  // saved cursor position (for escape sequence
+                             // emulation)
+#endif
 };
 
 static void term_writef(term_t* term, const char* fmt, ...);
@@ -92,7 +109,15 @@ static bool term_write_direct(term_t* term, const char* s, ssize_t n);
 static void term_append_buf(term_t* term, const char* s, ssize_t n);
 static bool term_get_cursor_pos(term_t* term, ssize_t* row, ssize_t* col);
 
+//-------------------------------------------------------------
+// Colors
+//-------------------------------------------------------------
+
 #include "term_color.c"
+
+//-------------------------------------------------------------
+// Helpers
+//-------------------------------------------------------------
 
 ic_private void term_right(term_t* term, ssize_t n) {
     if (n <= 0) {
@@ -136,6 +161,9 @@ ic_private ssize_t term_get_height(term_t* term) {
 }
 
 ic_private bool term_is_cursor_at_line_start(term_t* term) {
+    if (term == NULL) {
+        return true;
+    }
     if (term->cursor_state_tracked) {
         return term->cursor_at_line_start;
     }
@@ -154,15 +182,30 @@ ic_private bool term_is_cursor_at_line_start(term_t* term) {
 }
 
 ic_private bool term_line_has_visible_content(term_t* term) {
+    if (term == NULL) {
+        return false;
+    }
     if (term->line_state_tracked) {
         return term->line_has_visible;
     }
+    if (!term_is_interactive(term)) {
+        return false;
+    }
+    if (tty_input_pending(term->tty)) {
+        return false;
+    }
     ssize_t row = 0;
     ssize_t col = 0;
-    return term_query_cursor_pos(term, &row, &col) && col > 1;
+    if (!term_get_cursor_pos(term, &row, &col)) {
+        return false;
+    }
+    return (col > 1);
 }
 
 ic_private bool term_query_cursor_pos(term_t* term, ssize_t* row, ssize_t* col) {
+    if (term == NULL || row == NULL || col == NULL) {
+        return false;
+    }
     if (!term_is_interactive(term) || term->tty == NULL) {
         return false;
     }
@@ -173,10 +216,16 @@ ic_private bool term_query_cursor_pos(term_t* term, ssize_t* row, ssize_t* col) 
 }
 
 ic_private void term_set_track_output(term_t* term, bool enable) {
+    if (term == NULL) {
+        return;
+    }
     term->track_output = enable;
 }
 
 ic_private void term_reset_line_state(term_t* term) {
+    if (term == NULL) {
+        return;
+    }
     term->line_state_tracked = false;
     term->line_has_visible = false;
     term->cursor_state_tracked = false;
@@ -184,6 +233,9 @@ ic_private void term_reset_line_state(term_t* term) {
 }
 
 ic_private void term_mark_line_visible(term_t* term, bool visible) {
+    if (term == NULL) {
+        return;
+    }
     term->line_state_tracked = true;
     term->line_has_visible = visible;
     term->cursor_state_tracked = true;
@@ -259,17 +311,39 @@ ic_private void term_set_attr(term_t* term, attr_t attr) {
         term_italic(term, attr.x.italic == IC_ON);
         term->attr.x.italic = attr.x.italic;
     }
+    assert(attr.x.color == term->attr.x.color || attr.x.color == IC_COLOR_NONE);
+    assert(attr.x.bgcolor == term->attr.x.bgcolor || attr.x.bgcolor == IC_COLOR_NONE);
+    assert(attr.x.bold == term->attr.x.bold || attr.x.bold == IC_NONE);
+    assert(attr.x.reverse == term->attr.x.reverse || attr.x.reverse == IC_NONE);
+    assert(attr.x.underline == term->attr.x.underline || attr.x.underline == IC_NONE);
+    assert(attr.x.italic == term->attr.x.italic || attr.x.italic == IC_NONE);
+    assert(attr.x.underline_color == term->attr.x.underline_color ||
+           attr.x.underline_color == IC_COLOR_NONE);
 }
 
 ic_private void term_clear_lines_to_end(term_t* term) {
     term_write(term, "\r" IC_CSI "J");
 }
 
+/*
+ic_private void term_show_cursor(term_t* term, bool on) {
+  term_write(term, on ? IC_CSI "?25h" : IC_CSI "?25l");
+}
+*/
+
+//-------------------------------------------------------------
+// Formatted output
+//-------------------------------------------------------------
+
 static void term_writef(term_t* term, const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    (void)sbuf_append_vprintf(term->buf, fmt, ap);
+    term_vwritef(term, fmt, ap);
     va_end(ap);
+}
+
+ic_private void term_vwritef(term_t* term, const char* fmt, va_list args) {
+    (void)sbuf_append_vprintf(term->buf, fmt, args);
 }
 
 ic_private void term_write_formatted(term_t* term, const char* s, const attr_t* attrs) {
@@ -279,11 +353,14 @@ ic_private void term_write_formatted(term_t* term, const char* s, const attr_t* 
 ic_private void term_write_formatted_n(term_t* term, const char* s, const attr_t* attrs,
                                        ssize_t len) {
     if (attrs == NULL) {
+        // write directly, but only the first len bytes
         term_write_n(term, s, len);
     } else {
+        // ensure raw mode from now on
         if (term->raw_enabled <= 0) {
             term_start_raw(term);
         }
+        // and output with text attributes
         const attr_t default_attr = term_get_attr(term);
         attr_t attr = attr_none();
         ssize_t i = 0;
@@ -311,8 +388,11 @@ ic_private void term_write_formatted_n(term_t* term, const char* s, const attr_t
     }
 }
 
+//-------------------------------------------------------------
+// Write to the terminal
 // The buffered functions are used to reduce cursor flicker
 // during refresh
+//-------------------------------------------------------------
 
 ic_private void term_beep(term_t* term) {
     if (term->silent) {
@@ -345,6 +425,9 @@ ic_private void term_write(term_t* term, const char* s) {
 // Semantic escape sequences do not describe output written directly by an embedding shell or
 // child process, so treating them as tracked output can hide real partial-line content.
 ic_private void term_write_untracked(term_t* term, const char* s) {
+    if (term == NULL) {
+        return;
+    }
     const bool track_output = term->track_output;
     term->track_output = false;
     term_write(term, s);
@@ -361,9 +444,15 @@ ic_private void term_write_n(term_t* term, const char* s, ssize_t n) {
     term_append_buf(term, s, n);
 }
 
+//-------------------------------------------------------------
+// Buffering
+//-------------------------------------------------------------
+
 ic_private void term_flush(term_t* term) {
     if (term->update_depth == 0 && sbuf_len(term->buf) > 0) {
+        // term_show_cursor(term,false);
         (void)term_write_direct(term, sbuf_string(term->buf), sbuf_len(term->buf));
+        // term_show_cursor(term,true);
         sbuf_clear(term->buf);
     }
 }
@@ -402,6 +491,10 @@ static void term_check_flush(term_t* term, bool contains_nl) {
     }
 }
 
+//-------------------------------------------------------------
+// Init
+//-------------------------------------------------------------
+
 static void term_init_raw(term_t* term);
 
 ic_private term_t* term_new(alloc_t* mem, tty_t* tty, bool nocolor, bool silent, int fd_out) {
@@ -435,6 +528,7 @@ ic_private term_t* term_new(alloc_t* mem, tty_t* tty, bool nocolor, bool silent,
         term->nocolor = true;
     }
     if (!term->nocolor) {
+        // detect color palette
         // COLORTERM takes precedence
         const char* colorterm = getenv("COLORTERM");
         const char* eterm = getenv("TERM");
@@ -482,7 +576,7 @@ ic_private term_t* term_new(alloc_t* mem, tty_t* tty, bool nocolor, bool silent,
                   colorterm, eterm);
     }
 
-    // read COLUMNS/LINES from the environment for a better initial guess.
+    // read COLUMS/LINES from the environment for a better initial guess.
     const char* env_columns = getenv("COLUMNS");
     if (env_columns != NULL) {
         (void)ic_atoz(env_columns, &term->width);
@@ -492,13 +586,10 @@ ic_private term_t* term_new(alloc_t* mem, tty_t* tty, bool nocolor, bool silent,
         (void)ic_atoz(env_lines, &term->height);
     }
 
-    if (term_is_interactive(term)) {
-        term_init_raw(term);
-    }
+    // initialize raw terminal output and terminal dimensions
+    term_init_raw(term);
     (void)term_update_dim(term);
-    if (term_is_interactive(term)) {
-        term_attr_reset(term);  // ensure we are at default settings
-    }
+    term_attr_reset(term);  // ensure we are at default settings
 
     return term;
 }
@@ -507,15 +598,14 @@ ic_private bool term_is_interactive(const term_t* term) {
     if (term == NULL || isatty(term->fd_out) == 0) {
         return false;
     }
+    // check dimensions (0 is used for debuggers)
+    // if (term->width <= 0) return false;
 
+    // check editing support
     const char* eterm = getenv("TERM");
     debug_msg("term: TERM=%s\n", eterm);
-    // These terminals do not support line editing. Compare the whole name.
-    static const char* const unsupported[] = {"dumb", "cons25", "emacs"};
-    for (size_t i = 0; eterm != NULL && i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
-        if (ic_stricmp(eterm, unsupported[i]) == 0) {
-            return false;
-        }
+    if (eterm != NULL && (strstr("dumb|DUMB|cons25|CONS25|emacs|EMACS", eterm) != NULL)) {
+        return false;
     }
 
     return true;
@@ -545,18 +635,22 @@ ic_private void term_free(term_t* term) {
     mem_free(mem, term);
 }
 
+//-------------------------------------------------------------
 // For best portability and applications inserting CSI SGR (ESC[ .. m)
 // codes themselves in strings, we interpret these at the
 // lowest level so we can have a `term_get_attr` function which
 // is needed for bracketed styles etc.
+//-------------------------------------------------------------
 
 static void term_append_esc(term_t* term, const char* const s, ssize_t len) {
     if (s[1] == '[' && s[len - 1] == 'm') {
+        // it is a CSI SGR sequence: ESC[ ... m
         if (term->nocolor) {
             return;  // ignore escape sequences if nocolor is set
         }
         term->attr = attr_update_with(term->attr, attr_from_esc_sgr(s, len));
     }
+    // and write out the escape sequence as-is
     (void)sbuf_append_n(term->buf, s, len);
 }
 
@@ -613,9 +707,17 @@ static void term_append_buf(term_t* term, const char* s, ssize_t len) {
         }
         pos += next;
     }
+    // possibly flush
     term_check_flush(term, newline);
 }
 
+//-------------------------------------------------------------
+// Platform dependent: Write directly to the terminal
+//-------------------------------------------------------------
+
+#if !defined(_WIN32)
+
+// write to the console without further processing
 static bool term_write_direct(term_t* term, const char* s, ssize_t n) {
     ssize_t count = 0;
     while (count < n) {
@@ -629,6 +731,360 @@ static bool term_write_direct(term_t* term, const char* s, ssize_t n) {
     }
     return true;
 }
+
+#else
+
+//----------------------------------------------------------------------------------
+// On windows we use the new virtual terminal processing if it is available
+// (Windows Terminal) but fall back to  ansi escape emulation on older systems
+// but also for example the PS terminal
+//
+// note: we use row/col as 1-based ANSI escape while windows X/Y coords are
+// 0-based.
+//-----------------------------------------------------------------------------------
+
+#if !defined(ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING (0)
+#endif
+#if !defined(ENABLE_LVB_GRID_WORLDWIDE)
+#define ENABLE_LVB_GRID_WORLDWIDE (0)
+#endif
+
+// direct write to the console without further processing
+static bool term_write_console(term_t* term, const char* s, ssize_t n) {
+    DWORD written;
+    // WriteConsoleA(term->hcon, s, (DWORD)(to_size_t(n)), &written, NULL);
+    WriteFile(term->hcon, s, (DWORD)(to_size_t(n)), &written,
+              NULL);  // so it can be redirected
+    return (written == (DWORD)(to_size_t(n)));
+}
+
+static bool term_get_cursor_pos(term_t* term, ssize_t* row, ssize_t* col) {
+    *row = 0;
+    *col = 0;
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(term->hcon, &info)) {
+        return false;
+    }
+    *row = (ssize_t)info.dwCursorPosition.Y + 1;
+    *col = (ssize_t)info.dwCursorPosition.X + 1;
+    return true;
+}
+
+static void term_move_cursor_to(term_t* term, ssize_t row, ssize_t col) {
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(term->hcon, &info)) {
+        return;
+    }
+    if (col > info.dwSize.X) {
+        col = info.dwSize.X;
+    }
+    if (row > info.dwSize.Y) {
+        row = info.dwSize.Y;
+    }
+    if (col <= 0) {
+        col = 1;
+    }
+    if (row <= 0) {
+        row = 1;
+    }
+    COORD coord;
+    coord.X = (SHORT)col - 1;
+    coord.Y = (SHORT)row - 1;
+    SetConsoleCursorPosition(term->hcon, coord);
+}
+
+static void term_cursor_save(term_t* term) {
+    memset(&term->hcon_save_cursor, 0, sizeof(term->hcon_save_cursor));
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(term->hcon, &info)) {
+        return;
+    }
+    term->hcon_save_cursor = info.dwCursorPosition;
+}
+
+static void term_cursor_restore(term_t* term) {
+    if (term->hcon_save_cursor.X == 0) {
+        return;
+    }
+    SetConsoleCursorPosition(term->hcon, term->hcon_save_cursor);
+}
+
+static void term_move_cursor(term_t* term, ssize_t drow, ssize_t dcol, ssize_t n) {
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(term->hcon, &info)) {
+        return;
+    }
+    COORD cur = info.dwCursorPosition;
+    ssize_t col = (ssize_t)cur.X + 1 + n * dcol;
+    ssize_t row = (ssize_t)cur.Y + 1 + n * drow;
+    term_move_cursor_to(term, row, col);
+}
+
+static void term_cursor_visible(term_t* term, bool visible) {
+    CONSOLE_CURSOR_INFO info;
+    if (!GetConsoleCursorInfo(term->hcon, &info)) {
+        return;
+    }
+    info.bVisible = visible;
+    SetConsoleCursorInfo(term->hcon, &info);
+}
+
+static void term_erase_line(term_t* term, ssize_t mode) {
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(term->hcon, &info)) {
+        return;
+    }
+    DWORD written;
+    COORD start;
+    ssize_t length;
+    if (mode == 2) {
+        // entire line
+        start.X = 0;
+        start.Y = info.dwCursorPosition.Y;
+        length = (ssize_t)info.srWindow.Right + 1;
+    } else if (mode == 1) {
+        // to start of line
+        start.X = 0;
+        start.Y = info.dwCursorPosition.Y;
+        length = info.dwCursorPosition.X;
+    } else {
+        // to end of line
+        length = (ssize_t)info.srWindow.Right - info.dwCursorPosition.X + 1;
+        start = info.dwCursorPosition;
+    }
+    FillConsoleOutputAttribute(term->hcon, term->hcon_default_attr, (DWORD)length, start, &written);
+    FillConsoleOutputCharacterA(term->hcon, ' ', (DWORD)length, start, &written);
+}
+
+static void term_clear_screen(term_t* term, ssize_t mode) {
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(term->hcon, &info)) {
+        return;
+    }
+    COORD start;
+    start.X = 0;
+    start.Y = 0;
+    ssize_t length;
+    ssize_t width = (ssize_t)info.dwSize.X;
+    if (mode == 2) {
+        // entire screen
+        length = width * info.dwSize.Y;
+    } else if (mode == 1) {
+        // to cursor
+        length = (width * ((ssize_t)info.dwCursorPosition.Y - 1)) + info.dwCursorPosition.X;
+    } else {
+        // from cursor
+        start = info.dwCursorPosition;
+        length = (width * ((ssize_t)info.dwSize.Y - info.dwCursorPosition.Y)) +
+                 (width - info.dwCursorPosition.X + 1);
+    }
+    DWORD written;
+    FillConsoleOutputAttribute(term->hcon, term->hcon_default_attr, (DWORD)length, start, &written);
+    FillConsoleOutputCharacterA(term->hcon, ' ', (DWORD)length, start, &written);
+}
+
+static WORD attr_color[8] = {
+    0,                                                    // black
+    FOREGROUND_RED,                                       // maroon
+    FOREGROUND_GREEN,                                     // green
+    FOREGROUND_RED | FOREGROUND_GREEN,                    // orange
+    FOREGROUND_BLUE,                                      // navy
+    FOREGROUND_RED | FOREGROUND_BLUE,                     // purple
+    FOREGROUND_GREEN | FOREGROUND_BLUE,                   // teal
+    FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE,  // light gray
+};
+
+static void term_set_win_attr(term_t* term, attr_t ta) {
+    WORD def_attr = term->hcon_default_attr;
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(term->hcon, &info)) {
+        return;
+    }
+    WORD cur_attr = info.wAttributes;
+    WORD attr = cur_attr;
+    if (ta.x.color != IC_COLOR_NONE) {
+        if (ta.x.color >= IC_ANSI_BLACK && ta.x.color <= IC_ANSI_SILVER) {
+            attr = (attr & 0xFFF0) | attr_color[ta.x.color - IC_ANSI_BLACK];
+        } else if (ta.x.color >= IC_ANSI_GRAY && ta.x.color <= IC_ANSI_WHITE) {
+            attr = (attr & 0xFFF0) | attr_color[ta.x.color - IC_ANSI_GRAY] | FOREGROUND_INTENSITY;
+        } else if (ta.x.color == IC_ANSI_DEFAULT) {
+            attr = (attr & 0xFFF0) | (def_attr & 0x000F);
+        }
+    }
+    if (ta.x.bgcolor != IC_COLOR_NONE) {
+        if (ta.x.bgcolor >= IC_ANSI_BLACK && ta.x.bgcolor <= IC_ANSI_SILVER) {
+            attr = (attr & 0xFF0F) | (WORD)(attr_color[ta.x.bgcolor - IC_ANSI_BLACK] << 4);
+        } else if (ta.x.bgcolor >= IC_ANSI_GRAY && ta.x.bgcolor <= IC_ANSI_WHITE) {
+            attr = (attr & 0xFF0F) | (WORD)(attr_color[ta.x.bgcolor - IC_ANSI_GRAY] << 4) |
+                   BACKGROUND_INTENSITY;
+        } else if (ta.x.bgcolor == IC_ANSI_DEFAULT) {
+            attr = (attr & 0xFF0F) | (def_attr & 0x00F0);
+        }
+    }
+    if (ta.x.underline != IC_NONE) {
+        attr =
+            (attr & ~COMMON_LVB_UNDERSCORE) | (ta.x.underline == IC_ON ? COMMON_LVB_UNDERSCORE : 0);
+    }
+    if (ta.x.reverse != IC_NONE) {
+        attr = (attr & ~COMMON_LVB_REVERSE_VIDEO) |
+               (ta.x.reverse == IC_ON ? COMMON_LVB_REVERSE_VIDEO : 0);
+    }
+    if (attr != cur_attr) {
+        SetConsoleTextAttribute(term->hcon, attr);
+    }
+}
+
+static ssize_t esc_param(const char* s, ssize_t def) {
+    if (*s == '?') {
+        s++;
+    }
+    ssize_t n = def;
+    ic_atoz(s, &n);
+    return n;
+}
+
+static void esc_param2(const char* s, ssize_t* p1, ssize_t* p2, ssize_t def) {
+    if (*s == '?') {
+        s++;
+    }
+    *p1 = def;
+    *p2 = def;
+    ic_atoz2(s, p1, p2);
+}
+
+// Emulate escape sequences on older windows.
+static void term_write_esc(term_t* term, const char* s, ssize_t len) {
+    ssize_t row;
+    ssize_t col;
+
+    if (s[1] == '[') {
+        switch (s[len - 1]) {
+            case 'A':
+                term_move_cursor(term, -1, 0, esc_param(s + 2, 1));
+                break;
+            case 'B':
+                term_move_cursor(term, 1, 0, esc_param(s + 2, 1));
+                break;
+            case 'C':
+                term_move_cursor(term, 0, 1, esc_param(s + 2, 1));
+                break;
+            case 'D':
+                term_move_cursor(term, 0, -1, esc_param(s + 2, 1));
+                break;
+            case 'H':
+                esc_param2(s + 2, &row, &col, 1);
+                term_move_cursor_to(term, row, col);
+                break;
+            case 'K':
+                term_erase_line(term, esc_param(s + 2, 0));
+                break;
+            case 'm':
+                term_set_win_attr(term, attr_from_esc_sgr(s, len));
+                break;
+
+            // support some less standard escape codes (currently not used by
+            // isocline)
+            case 'E':  // line down
+                term_get_cursor_pos(term, &row, &col);
+                row += esc_param(s + 2, 1);
+                term_move_cursor_to(term, row, 1);
+                break;
+            case 'F':  // line up
+                term_get_cursor_pos(term, &row, &col);
+                row -= esc_param(s + 2, 1);
+                term_move_cursor_to(term, row, 1);
+                break;
+            case 'G':  // absolute column
+                term_get_cursor_pos(term, &row, &col);
+                col = esc_param(s + 2, 1);
+                term_move_cursor_to(term, row, col);
+                break;
+            case 'J':
+                term_clear_screen(term, esc_param(s + 2, 0));
+                break;
+            case 'h':
+                if (strncmp(s + 2, "?25h", 4) == 0) {
+                    term_cursor_visible(term, true);
+                }
+                break;
+            case 'l':
+                if (strncmp(s + 2, "?25l", 4) == 0) {
+                    term_cursor_visible(term, false);
+                }
+                break;
+            case 's':
+                term_cursor_save(term);
+                break;
+            case 'u':
+                term_cursor_restore(term);
+                break;
+                // otherwise ignore
+        }
+    } else if (s[1] == '7') {
+        term_cursor_save(term);
+    } else if (s[1] == '8') {
+        term_cursor_restore(term);
+    } else {
+        // Ignore unsupported escape sequences.
+    }
+}
+
+static bool term_write_direct(term_t* term, const char* s, ssize_t len) {
+    term_cursor_visible(term, false);  // reduce flicker
+    ssize_t pos = 0;
+    if ((term->hcon_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0) {
+        // use the builtin virtual terminal processing. (enables truecolor for
+        // example)
+        term_write_console(term, s, len);
+        pos = len;
+    } else {
+        // emulate escape sequences
+        while (pos < len) {
+            // handle non-control in bulk (including utf-8 sequences)
+            // (We don't need to handle utf-8 separately as we set the codepage
+            // to always be in utf-8 mode)
+            ssize_t nonctrl = 0;
+            ssize_t next;
+            while ((next = str_next_ofs(s, len, pos + nonctrl, NULL)) > 0 &&
+                   (uint8_t)s[pos + nonctrl] >= ' ' && (uint8_t)s[pos + nonctrl] <= 0x7F) {
+                nonctrl += next;
+            }
+            if (nonctrl > 0) {
+                term_write_console(term, s + pos, nonctrl);
+                pos += nonctrl;
+            }
+            if (next <= 0) {
+                break;
+            }
+
+            if ((uint8_t)s[pos] >= 0x80) {
+                // utf8 is already processed
+                term_write_console(term, s + pos, next);
+            } else if (next > 1 && s[pos] == '\x1B') {
+                // handle control (note: str_next_ofs considers whole CSI escape
+                // sequences at a time)
+                term_write_esc(term, s + pos, next);
+            } else if (next == 1 &&
+                       (s[pos] == '\r' || s[pos] == '\n' || s[pos] == '\t' || s[pos] == '\b')) {
+                term_write_console(term, s + pos, next);
+            } else {
+                // Ignore unsupported control bytes.
+            }
+            pos += next;
+        }
+    }
+    term_cursor_visible(term, true);
+    assert(pos == len);
+    return (pos == len);
+}
+#endif
+
+//-------------------------------------------------------------
+// Update terminal dimensions
+//-------------------------------------------------------------
+
+#if !defined(_WIN32)
 
 // send escape query that may return a response on the tty
 static bool term_esc_query_raw(term_t* term, const char* query, char* buf, ssize_t buflen,
@@ -697,6 +1153,7 @@ static bool cursor_response_matches(const char* response, void* arg) {
 }
 
 static bool term_get_cursor_pos(term_t* term, ssize_t* row, ssize_t* col) {
+    // send escape query
     char buf[128];
     if (!term_esc_query(term, "\x1B[6n", buf, 128, cursor_response_matches, NULL)) {
         return false;
@@ -723,6 +1180,7 @@ ic_private bool term_update_dim(term_t* term) {
     ssize_t rows = 0;
     struct winsize ws;
     if (ioctl(term->fd_out, TIOCGWINSZ, &ws) >= 0) {
+        // ioctl succeeded
         cols = ws.ws_col;  // debuggers return 0 for the column
         rows = ws.ws_row;
     } else {
@@ -739,9 +1197,12 @@ ic_private bool term_update_dim(term_t* term) {
                 rows = row1;
             }
             term_set_cursor_pos(term, row0, col0);
+        } else {
+            // Cannot query position; leave cols/rows at 0.
         }
     }
 
+    // update width and return whether it changed.
     bool changed = (term->width != cols || term->height != rows);
     debug_msg("terminal dim: %zd,%zd: %s\n", rows, cols, changed ? "changed" : "unchanged");
     if (cols > 0) {
@@ -750,6 +1211,34 @@ ic_private bool term_update_dim(term_t* term) {
     }
     return changed;
 }
+
+#else
+
+ic_private bool term_update_dim(term_t* term) {
+    if (term->hcon == 0) {
+        term->hcon = GetConsoleWindow();
+    }
+    ssize_t rows = 0;
+    ssize_t cols = 0;
+    CONSOLE_SCREEN_BUFFER_INFO sbinfo;
+    if (GetConsoleScreenBufferInfo(term->hcon, &sbinfo)) {
+        cols = (ssize_t)sbinfo.srWindow.Right - (ssize_t)sbinfo.srWindow.Left + 1;
+        rows = (ssize_t)sbinfo.srWindow.Bottom - (ssize_t)sbinfo.srWindow.Top + 1;
+    }
+    bool changed = (term->width != cols || term->height != rows);
+    term->width = cols;
+    term->height = rows;
+    debug_msg("term: update dim: %zd, %zd\n", term->height, term->width);
+    return changed;
+}
+
+#endif
+
+//-------------------------------------------------------------
+// Enable/disable terminal raw mode
+//-------------------------------------------------------------
+
+#if !defined(_WIN32)
 
 // On non-windows, the terminal is set in raw mode by the tty.
 
@@ -845,8 +1334,10 @@ static void term_update_ansi16(term_t* term) {
     uint8_t cmap[48];
     memset(cmap, 0, 48);
     if (ioctl(term->fd_out, GIO_CMAP, &cmap) >= 0) {
+        // success
         for (ssize_t i = 0; i < 48; i += 3) {
-            uint32_t color = ((uint32_t)cmap[i] << 16) | ((uint32_t)cmap[i + 1] << 8) | cmap[i + 2];
+            uint32_t color =
+                ((uint32_t)(cmap[i]) << 16) | ((uint32_t)(cmap[i + 1]) << 8) | cmap[i + 2];
             debug_msg("term (ioctl) ansi color %zd: 0x%06x\n", i, color);
             ansi256[i / 3] = color;  // three bytes for each of the 16 colors
         }
@@ -878,3 +1369,85 @@ static void term_init_raw(term_t* term) {
         term_update_ansi16(term);
     }
 }
+
+#else
+
+ic_private void term_start_raw(term_t* term) {
+    if (term->raw_enabled++ > 0) {
+        return;
+    }
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (GetConsoleScreenBufferInfo(term->hcon, &info)) {
+        term->hcon_orig_attr = info.wAttributes;
+    }
+    term->hcon_orig_cp = GetConsoleOutputCP();
+    SetConsoleOutputCP(CP_UTF8);
+    if (term->hcon_mode == 0) {
+        // first time initialization
+        DWORD mode = ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT |
+                     ENABLE_LVB_GRID_WORLDWIDE;  // for \r \n and \b
+        // use escape sequence handling if available and the terminal supports
+        // it (so we can use rgb colors in Windows terminal) Unfortunately, in
+        // plain powershell, we can successfully enable terminal processing but
+        // it still fails to render correctly; so we require the palette be
+        // large enough (like in Windows Terminal)
+        if (term->palette >= ANSI256 &&
+            SetConsoleMode(term->hcon, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
+            term->hcon_mode = mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+            debug_msg("term: console mode: virtual terminal processing enabled\n");
+        }
+        // no virtual terminal processing, emulate instead
+        else if (SetConsoleMode(term->hcon, mode)) {
+            term->hcon_mode = mode;
+            term->palette = ANSI16;
+        }
+        GetConsoleMode(term->hcon, &mode);
+        debug_msg("term: console mode: orig: 0x%x, new: 0x%x, current 0x%x\n", term->hcon_orig_mode,
+                  term->hcon_mode, mode);
+    } else {
+        SetConsoleMode(term->hcon, term->hcon_mode);
+    }
+}
+
+ic_private void term_end_raw(term_t* term, bool force) {
+    if (term->raw_enabled <= 0) {
+        return;
+    }
+    if (!force && term->raw_enabled > 1) {
+        term->raw_enabled--;
+    } else {
+        term->raw_enabled = 0;
+        SetConsoleMode(term->hcon, term->hcon_orig_mode);
+        SetConsoleOutputCP(term->hcon_orig_cp);
+        SetConsoleTextAttribute(term->hcon, term->hcon_orig_attr);
+    }
+}
+
+static void term_init_raw(term_t* term) {
+    term->hcon = GetStdHandle(STD_OUTPUT_HANDLE);
+    GetConsoleMode(term->hcon, &term->hcon_orig_mode);
+    CONSOLE_SCREEN_BUFFER_INFOEX info;
+    memset(&info, 0, sizeof(info));
+    info.cbSize = sizeof(info);
+    if (GetConsoleScreenBufferInfoEx(term->hcon, &info)) {
+        // store default attributes
+        term->hcon_default_attr = info.wAttributes;
+        // update our color table with the actual colors used.
+        for (unsigned i = 0; i < 16; i++) {
+            COLORREF cr = info.ColorTable[i];
+            uint32_t color = (ic_cap8(GetRValue(cr)) << 16) | (ic_cap8(GetGValue(cr)) << 8) |
+                             ic_cap8(GetBValue(cr));  // COLORREF = BGR
+            // index is also in reverse in the bits 0 and 2
+            unsigned j = (i & 0x08) | ((i & 0x04) >> 2) | (i & 0x02) | (i & 0x01) << 2;
+            debug_msg("term: ansi color %d is 0x%06x\n", j, color);
+            ansi256[j] = color;
+        }
+    } else {
+        DWORD err = GetLastError();
+        debug_msg("term: cannot get console screen buffer: %d %x", err, err);
+    }
+    term_start_raw(term);  // initialize the hcon_mode
+    term_end_raw(term, false);
+}
+
+#endif

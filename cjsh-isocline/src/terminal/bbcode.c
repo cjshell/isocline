@@ -45,8 +45,16 @@
 #include "stringbuf.h"
 #include "term.h"
 
+//-------------------------------------------------------------
+// HTML color table
+//-------------------------------------------------------------
+
 #include "bbcode_colors.c"
 #include "tty.h"
+
+//-------------------------------------------------------------
+// Types
+//-------------------------------------------------------------
 
 typedef struct style_s {
     const char* name;  // name of the style
@@ -77,9 +85,6 @@ static void tag_init(tag_t* tag) {
     memset(tag, 0, sizeof(*tag));
 }
 
-#define BBCODE_WIDTH_CACHE (8)
-#define BBCODE_STYLE_CACHE (64)  // a power of two
-
 struct bbcode_s {
     tag_t* tags;  // stack of tags; one entry for each open tag
     ssize_t tags_capacity;
@@ -87,23 +92,17 @@ struct bbcode_s {
     style_t* styles;  // list of used defined styles
     ssize_t styles_capacity;
     ssize_t styles_count;
-    term_t* term;      // terminal
-    alloc_t* mem;      // allocator
+    term_t* term;  // terminal
+    alloc_t* mem;  // allocator
+    // caches
     stringbuf_t* out;  // print buffer
     attrbuf_t* out_attrs;
     stringbuf_t* vout;  // vprintf buffer
-    // Redraws measure the same prompt strings and look up the same styles many times.
-    struct {
-        char* text;
-        ssize_t term_width;  // a width tag is clipped to the terminal width
-        ssize_t width;
-    } width_cache[BBCODE_WIDTH_CACHE];
-    ssize_t width_cache_next;
-    struct {
-        char* name;
-        attr_t attr;
-    } style_cache[BBCODE_STYLE_CACHE];
 };
+
+//-------------------------------------------------------------
+// Create, helpers
+//-------------------------------------------------------------
 
 ic_private bbcode_t* bbcode_new(alloc_t* mem, term_t* term) {
     bbcode_t* bb = mem_zalloc_tp(mem, bbcode_t);
@@ -124,34 +123,13 @@ ic_private void bbcode_free(bbcode_t* bb) {
     }
     mem_free(bb->mem, bb->tags);
     mem_free(bb->mem, bb->styles);
-    for (ssize_t i = 0; i < BBCODE_WIDTH_CACHE; i++) {
-        mem_free(bb->mem, bb->width_cache[i].text);
-    }
-    for (ssize_t i = 0; i < BBCODE_STYLE_CACHE; i++) {
-        mem_free(bb->mem, bb->style_cache[i].name);
-    }
     sbuf_free(bb->vout);
     sbuf_free(bb->out);
     attrbuf_free(bb->out_attrs);
     mem_free(bb->mem, bb);
 }
 
-static void bbcode_style_cache_clear(bbcode_t* bb) {
-    for (ssize_t i = 0; i < BBCODE_STYLE_CACHE; i++) {
-        mem_free(bb->mem, bb->style_cache[i].name);
-        bb->style_cache[i].name = NULL;
-    }
-}
-
 static void bbcode_style_add(bbcode_t* bb, const char* style_name, attr_t attr) {
-    bbcode_style_cache_clear(bb);
-    // Redefine in place. Theme reloads otherwise grow the list that every lookup scans.
-    for (ssize_t i = 0; i < bb->styles_count; i++) {
-        if (strcmp(bb->styles[i].name, style_name) == 0) {
-            bb->styles[i].attr = attr;
-            return;
-        }
-    }
     if (bb->styles_count >= bb->styles_capacity) {
         ssize_t newlen = bb->styles_capacity + 32;
         style_t* p = mem_realloc_tp(bb->mem, style_t, bb->styles, newlen);
@@ -196,16 +174,27 @@ static void bbcode_tag_pop(bbcode_t* bb, tag_t* tag) {
     }
 }
 
+//-------------------------------------------------------------
+// Invalid parse/values/balance
+//-------------------------------------------------------------
+
 static void bbcode_invalid(const char* fmt, ...) {
     if (getenv("ISOCLINE_BBCODE_DEBUG") != NULL) {
         va_list args;
         va_start(args, fmt);
-        (void)vfprintf(stderr, fmt, args);
+        if (vfprintf(stderr, fmt, args) < 0) {
+            (void)0;
+        }
         va_end(args);
     }
 }
 
+//-------------------------------------------------------------
+// Set attributes
+//-------------------------------------------------------------
+
 static attr_t bbcode_open(bbcode_t* bb, ssize_t out_pos, const tag_t* tag, attr_t current) {
+    // save current and set
     tag_t cur;
     tag_init(&cur);
     cur.name = tag->name;
@@ -217,10 +206,12 @@ static attr_t bbcode_open(bbcode_t* bb, ssize_t out_pos, const tag_t* tag, attr_
 }
 
 static bool bbcode_close(bbcode_t* bb, ssize_t base, const char* name, tag_t* pprev) {
+    // pop until match
     while (bb->tags_nesting > base) {
         tag_t prev;
         bbcode_tag_pop(bb, &prev);
         if (name == NULL || prev.name == NULL || ic_stricmp(prev.name, name) == 0) {
+            // matched
             if (pprev != NULL) {
                 *pprev = prev;
             }
@@ -230,7 +221,7 @@ static bool bbcode_close(bbcode_t* bb, ssize_t base, const char* name, tag_t* pp
             // depending if there is a matching open tag in our tags.
             bool has_open_tag = false;
             if (name != NULL) {
-                for (ssize_t i = bb->tags_nesting - 1; i >= base; i--) {
+                for (ssize_t i = bb->tags_nesting - 1; i > base; i--) {
                     if (bb->tags[i].name != NULL && ic_stricmp(bb->tags[i].name, name) == 0) {
                         has_open_tag = true;
                         break;
@@ -238,11 +229,12 @@ static bool bbcode_close(bbcode_t* bb, ssize_t base, const char* name, tag_t* pp
                 }
             }
             bbcode_invalid("bbcode: unbalanced tags: open [%s], close [/%s]\n", prev.name, name);
-            // Without a matching open tag, restore the tags and ignore this close tag.
-            // Otherwise continue popping until we hit the matching open tag.
             if (!has_open_tag) {
-                (void)bbcode_tag_push(bb, &prev);
+                (void)bbcode_tag_push(bb,
+                                      &prev);  // restore the tags and ignore this close tag
                 break;
+            } else {
+                // Continue popping until we hit the matching open tag.
             }
         }
     }
@@ -252,7 +244,11 @@ static bool bbcode_close(bbcode_t* bb, ssize_t base, const char* name, tag_t* pp
     return false;
 }
 
-static void attr_update_bool(const char* fname, signed int* field, const char* value) {
+//-------------------------------------------------------------
+// Update attributes
+//-------------------------------------------------------------
+
+static const char* attr_update_bool(const char* fname, signed int* field, const char* value) {
     if (value == NULL || value[0] == 0 || strcmp(value, "on") == 0 || strcmp(value, "true") == 0 ||
         strcmp(value, "1") == 0) {
         *field = IC_ON;
@@ -262,31 +258,16 @@ static void attr_update_bool(const char* fname, signed int* field, const char* v
     } else {
         bbcode_invalid("bbcode: invalid %s value: %s\n", fname, value);
     }
+    return fname;
 }
 
-static const style_color_t* html_color_lookup(const char* name) {
-    ssize_t lo = 0;
-    ssize_t hi = IC_HTML_COLOR_COUNT - 1;
-    while (lo <= hi) {
-        ssize_t mid = (lo + hi) / 2;
-        int cmp = strcmp(html_colors[mid].name, name);
-        if (cmp < 0) {
-            lo = mid + 1;
-        } else if (cmp > 0) {
-            hi = mid - 1;
-        } else {
-            return &html_colors[mid];
-        }
-    }
-    return NULL;
-}
-
-static void attr_update_color(const char* fname, ic_color_t* field, const char* value) {
+static const char* attr_update_color(const char* fname, ic_color_t* field, const char* value) {
     if (value == NULL || value[0] == 0 || strcmp(value, "none") == 0) {
         *field = IC_COLOR_NONE;
-        return;
+        return fname;
     }
 
+    // hex value
     if (value[0] == '#') {
         errno = 0;
         char* endptr = NULL;
@@ -296,14 +277,33 @@ static void attr_update_color(const char* fname, ic_color_t* field, const char* 
         } else {
             bbcode_invalid("bbcode: invalid color code: %s\n", value);
         }
-        return;
+        return fname;
     }
 
-    const style_color_t* info = html_color_lookup(value);
-    if (info == NULL) {
-        bbcode_invalid("bbcode: unknown %s: %s\n", fname, value);
+    // search color names
+    ssize_t lo = 0;
+    ssize_t hi = IC_HTML_COLOR_COUNT - 1;
+    while (lo <= hi) {
+        ssize_t mid = (lo + hi) / 2;
+        style_color_t* info = &html_colors[mid];
+        int cmp = strcmp(info->name, value);
+        if (cmp < 0) {
+            lo = mid + 1;
+        } else if (cmp > 0) {
+            hi = mid - 1;
+        } else {
+            *field = info->color;
+            return fname;
+        }
     }
-    *field = (info != NULL ? info->color : IC_COLOR_NONE);
+    bbcode_invalid("bbcode: unknown %s: %s\n", fname, value);
+    *field = IC_COLOR_NONE;
+    return fname;
+}
+
+static const char* attr_update_sgr(const char* fname, attr_t* attr, const char* value) {
+    *attr = attr_update_with(*attr, attr_from_sgr(value, ic_strlen(value)));
+    return fname;
 }
 
 static void attr_update_width(width_t* pwidth, char default_fill, const char* value) {
@@ -357,62 +357,126 @@ static void attr_update_width(width_t* pwidth, char default_fill, const char* va
     *pwidth = width;
 }
 
-static void attr_update_ansi_color(ic_color_t* color, const char* value) {
+static const char* attr_update_ansi_color(const char* fname, ic_color_t* color, const char* value) {
     ssize_t num = 0;
     if (ic_atoz(value, &num) && num >= 0 && num <= 256) {
         *color = color_from_ansi256(num);
     }
+    return fname;
 }
 
-// Return the canonical property name, or NULL if `attr_name` is not a property.
 static const char* attr_update_property(tag_t* tag, const char* attr_name, const char* value) {
-    static const char* const flags[] = {"bold", "italic", "underline", "reverse"};
-    signed int* const flag_fields[] = {&tag->attr.x.bold, &tag->attr.x.italic,
-                                       &tag->attr.x.underline, &tag->attr.x.reverse};
-    for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
-        if (strcmp(attr_name, flags[i]) == 0) {
-            attr_update_bool(flags[i], flag_fields[i], value);
-            return flags[i];
+    const char* fname = NULL;
+    fname = "bold";
+    if (strcmp(attr_name, fname) == 0) {
+        signed int b = IC_NONE;
+        (void)attr_update_bool(fname, &b, value);
+        if (b != IC_NONE) {
+            tag->attr.x.bold = b;
         }
+        return fname;
     }
-
-    // The first three take color names or codes. The ansi- forms take a palette index.
-    static const char* const colors[] = {"color",      "bgcolor",      "underline-color",
-                                         "ansi-color", "ansi-bgcolor", "ansi-underline-color"};
-    ic_color_t* const color_fields[] = {&tag->attr.x.color,           &tag->attr.x.bgcolor,
-                                        &tag->attr.x.underline_color, &tag->attr.x.color,
-                                        &tag->attr.x.bgcolor,         &tag->attr.x.underline_color};
-    const bool underline_alias =
-        (strcmp(attr_name, "underlinecolor") == 0 || strcmp(attr_name, "ulcolor") == 0);
-    for (size_t i = 0; i < sizeof(colors) / sizeof(colors[0]); i++) {
-        if (strcmp(attr_name, colors[i]) == 0 || (i == 2 && underline_alias)) {
-            ic_color_t color = IC_COLOR_NONE;
-            if (i < 3) {
-                attr_update_color(colors[i], &color, value);
-            } else {
-                attr_update_ansi_color(&color, value);
-            }
-            // An invalid value must not clear a color set earlier in the same tag.
-            if (color != IC_COLOR_NONE) {
-                *color_fields[i] = color;
-            }
-            return colors[i];
+    fname = "italic";
+    if (strcmp(attr_name, fname) == 0) {
+        signed int b = IC_NONE;
+        (void)attr_update_bool(fname, &b, value);
+        if (b != IC_NONE) {
+            tag->attr.x.italic = b;
         }
+        return fname;
     }
-
-    if (strcmp(attr_name, "ansi-sgr") == 0) {
-        tag->attr = attr_update_with(tag->attr, attr_from_sgr(value, ic_strlen(value)));
-        return "ansi-sgr";
+    fname = "underline";
+    if (strcmp(attr_name, fname) == 0) {
+        signed int b = IC_NONE;
+        (void)attr_update_bool(fname, &b, value);
+        if (b != IC_NONE) {
+            tag->attr.x.underline = b;
+        }
+        return fname;
     }
-    if (strcmp(attr_name, "width") == 0) {
+    fname = "reverse";
+    if (strcmp(attr_name, fname) == 0) {
+        signed int b = IC_NONE;
+        (void)attr_update_bool(fname, &b, value);
+        if (b != IC_NONE) {
+            tag->attr.x.reverse = b;
+        }
+        return fname;
+    }
+    fname = "color";
+    if (strcmp(attr_name, fname) == 0) {
+        unsigned int color = IC_COLOR_NONE;
+        (void)attr_update_color(fname, &color, value);
+        if (color != IC_COLOR_NONE) {
+            tag->attr.x.color = color;
+        }
+        return fname;
+    }
+    fname = "bgcolor";
+    if (strcmp(attr_name, fname) == 0) {
+        unsigned int color = IC_COLOR_NONE;
+        (void)attr_update_color(fname, &color, value);
+        if (color != IC_COLOR_NONE) {
+            tag->attr.x.bgcolor = color;
+        }
+        return fname;
+    }
+    fname = "underline-color";
+    if (strcmp(attr_name, fname) == 0 || strcmp(attr_name, "underlinecolor") == 0 ||
+        strcmp(attr_name, "ulcolor") == 0) {
+        unsigned int color = IC_COLOR_NONE;
+        (void)attr_update_color(fname, &color, value);
+        if (color != IC_COLOR_NONE) {
+            tag->attr.x.underline_color = color;
+        }
+        return fname;
+    }
+    fname = "ansi-sgr";
+    if (strcmp(attr_name, fname) == 0) {
+        (void)attr_update_sgr(fname, &tag->attr, value);
+        return fname;
+    }
+    fname = "ansi-color";
+    if (strcmp(attr_name, fname) == 0) {
+        ic_color_t color = IC_COLOR_NONE;
+        ;
+        (void)attr_update_ansi_color(fname, &color, value);
+        if (color != IC_COLOR_NONE) {
+            tag->attr.x.color = color;
+        }
+        return fname;
+    }
+    fname = "ansi-bgcolor";
+    if (strcmp(attr_name, fname) == 0) {
+        ic_color_t color = IC_COLOR_NONE;
+        ;
+        (void)attr_update_ansi_color(fname, &color, value);
+        if (color != IC_COLOR_NONE) {
+            tag->attr.x.bgcolor = color;
+        }
+        return fname;
+    }
+    fname = "ansi-underline-color";
+    if (strcmp(attr_name, fname) == 0) {
+        ic_color_t color = IC_COLOR_NONE;
+        (void)attr_update_ansi_color(fname, &color, value);
+        if (color != IC_COLOR_NONE) {
+            tag->attr.x.underline_color = color;
+        }
+        return fname;
+    }
+    fname = "width";
+    if (strcmp(attr_name, fname) == 0) {
         attr_update_width(&tag->width, ' ', value);
-        return "width";
+        return fname;
     }
-    if (strcmp(attr_name, "max-width") == 0) {
+    fname = "max-width";
+    if (strcmp(attr_name, fname) == 0) {
         attr_update_width(&tag->width, 0, value);
         return "width";
+    } else {
+        return NULL;
     }
-    return NULL;
 }
 
 static const style_t builtin_styles[] = {
@@ -426,6 +490,7 @@ static const style_t builtin_styles[] = {
 
 static bool attr_update_with_styles(tag_t* tag, const char* attr_name, const char* value,
                                     bool usebgcolor, const style_t* styles, ssize_t count) {
+    // direct hex color?
     if (attr_name[0] == '#' && (value == NULL || value[0] == 0)) {
         value = attr_name;
         attr_name = (usebgcolor ? "bgcolor" : "color");
@@ -449,7 +514,7 @@ static bool attr_update_with_styles(tag_t* tag, const char* attr_name, const cha
             return true;
         }
     }
-    // check builtin styles
+    // check builtin styles; todo: binary search?
     for (const style_t* style = builtin_styles; style->name != NULL; style++) {
         if (strcmp(style->name, attr_name) == 0) {
             tag->attr = attr_update_with(tag->attr, style->attr);
@@ -460,44 +525,45 @@ static bool attr_update_with_styles(tag_t* tag, const char* attr_name, const cha
         }
     }
     // check colors as a style
-    const style_color_t* info = html_color_lookup(attr_name);
-    if (info != NULL) {
-        attr_t cattr = attr_none();
-        if (usebgcolor) {
-            cattr.x.bgcolor = info->color;
+    ssize_t lo = 0;
+    ssize_t hi = IC_HTML_COLOR_COUNT - 1;
+    while (lo <= hi) {
+        ssize_t mid = (lo + hi) / 2;
+        style_color_t* info = &html_colors[mid];
+        int cmp = strcmp(info->name, attr_name);
+        if (cmp < 0) {
+            lo = mid + 1;
+        } else if (cmp > 0) {
+            hi = mid - 1;
         } else {
-            cattr.x.color = info->color;
+            attr_t cattr = attr_none();
+            if (usebgcolor) {
+                cattr.x.bgcolor = info->color;
+            } else {
+                cattr.x.color = info->color;
+            }
+            tag->attr = attr_update_with(tag->attr, cattr);
+            if (tag->name == NULL) {
+                tag->name = info->name;
+            }
+            return true;
         }
-        tag->attr = attr_update_with(tag->attr, cattr);
-        if (tag->name == NULL) {
-            tag->name = info->name;
-        }
-        return true;
     }
+    // not found
     bbcode_invalid("bbcode: unknown style: %s\n", attr_name);
     return false;
 }
 
 ic_private attr_t bbcode_style(bbcode_t* bb, const char* style_name) {
-    uint32_t hash = 2166136261u;
-    for (const unsigned char* p = (const unsigned char*)style_name; *p != 0; p++) {
-        hash = (hash ^ *p) * 16777619u;
-    }
-    const size_t slot = hash & (BBCODE_STYLE_CACHE - 1);
-    if (bb->style_cache[slot].name != NULL && strcmp(bb->style_cache[slot].name, style_name) == 0) {
-        return bb->style_cache[slot].attr;
-    }
     tag_t tag;
     tag_init(&tag);
     (void)attr_update_with_styles(&tag, style_name, NULL, false, bb->styles, bb->styles_count);
-    char* name = mem_strdup(bb->mem, style_name);
-    if (name != NULL) {
-        mem_free(bb->mem, bb->style_cache[slot].name);
-        bb->style_cache[slot].name = name;
-        bb->style_cache[slot].attr = tag.attr;
-    }
     return tag.attr;
 }
+
+//-------------------------------------------------------------
+// Parse tags
+//-------------------------------------------------------------
 
 static const char* parse_skip_white(const char* s) {
     while (*s != 0 && *s != ']') {
@@ -523,7 +589,7 @@ static const char* parse_attr_name(const char* s) {
     if (*s == '#') {
         s++;  // hex rgb color as id
         while (*s != 0 && *s != ']') {
-            if (!((*s >= 'a' && *s <= 'f') || (*s >= 'A' && *s <= 'F') ||
+            if (!((*s >= 'a' && *s <= 'f') || (*s >= 'A' && *s <= 'Z') ||
                   (*s >= '0' && *s <= '9'))) {
                 break;
             }
@@ -559,7 +625,7 @@ static const char* parse_value(const char* s, const char** start, const char** e
         *start = s;
         s++;
         while (*s != 0) {
-            if (!((*s >= 'a' && *s <= 'f') || (*s >= 'A' && *s <= 'F') ||
+            if (!((*s >= 'a' && *s <= 'f') || (*s >= 'A' && *s <= 'Z') ||
                   (*s >= '0' && *s <= '9'))) {
                 break;
             }
@@ -569,7 +635,7 @@ static const char* parse_value(const char* s, const char** start, const char** e
     } else {
         *start = s;
         while (*s != 0) {
-            if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') ||
+            if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'F') ||
                   (*s >= '0' && *s <= '9') || *s == '-' || *s == '_')) {
                 break;
             }
@@ -592,6 +658,7 @@ static const char* parse_tag_value(tag_t* tag, char* idbuf, const char* s, const
         bbcode_invalid("bbcode: empty identifier? %.10s...\n", id);
         return parse_skip_to_white(id);
     }
+    // "on" bgcolor?
     s = parse_skip_white(idend);
     if (idend - id == 2 && ic_strnicmp(id, "on", 2) == 0 && *s != '=') {
         usebgcolor = true;
@@ -603,6 +670,7 @@ static const char* parse_tag_value(tag_t* tag, char* idbuf, const char* s, const
         }
         s = parse_skip_white(idend);
     }
+    // value
     if (*s == '=') {
         s++;
         s = parse_skip_white(s);
@@ -665,6 +733,10 @@ static const char* parse_tag(tag_t* tag, char* idbuf, bool* open, bool* pre, con
     return s;
 }
 
+//---------------------------------------------------------
+// Styles
+//---------------------------------------------------------
+
 static void bbcode_parse_tag_content(bbcode_t* bb, const char* s, tag_t* tag) {
     tag_init(tag);
     if (s != NULL) {
@@ -685,13 +757,19 @@ ic_private void bbcode_style_open(bbcode_t* bb, const char* fmt) {
     term_set_attr(bb->term, bbcode_open(bb, 0, &tag, term_get_attr(bb->term)));
 }
 
-ic_private void bbcode_style_close(bbcode_t* bb) {
+ic_private void bbcode_style_close(bbcode_t* bb, const char* fmt) {
     const ssize_t base = bb->tags_nesting - 1;  // as we end a style
+    tag_t tag;
+    bbcode_parse_tag_content(bb, fmt, &tag);
     tag_t prev;
-    if (bbcode_close(bb, base, NULL, &prev)) {
+    if (bbcode_close(bb, base, tag.name, &prev)) {
         term_set_attr(bb->term, prev.attr);
     }
 }
+
+//---------------------------------------------------------
+// Restrict to width
+//---------------------------------------------------------
 
 static void bbcode_restrict_width(ssize_t start, width_t width, stringbuf_t* out,
                                   attrbuf_t* attr_out) {
@@ -707,26 +785,32 @@ static void bbcode_restrict_width(ssize_t start, width_t width, stringbuf_t* out
         return;  // fits exactly
     }
     if (w > width.w) {
+        // too large
         ssize_t innerw = (width.dots && width.w > 3 ? width.w - 3 : width.w);
         if (width.align == IC_ALIGN_RIGHT) {
+            // right align
             const ssize_t ndel = str_skip_until_fit(s, innerw);
             sbuf_delete_at(out, start, ndel);
             attrbuf_delete_at(attr_out, start, ndel);
             if (innerw < width.w) {
+                // add dots
                 (void)sbuf_insert_at(out, "...", start);
                 attr_t attr = attrbuf_attr_at(attr_out, start);
                 attrbuf_insert_at(attr_out, start, 3, attr);
             }
         } else {
+            // left or center align
             ssize_t count = str_take_while_fit(s, innerw);
             sbuf_delete_at(out, start + count, len - count);
             attrbuf_delete_at(attr_out, start + count, len - count);
             if (innerw < width.w) {
+                // add dots
                 attr_t attr = attrbuf_attr_at(attr_out, start);
                 (void)attrbuf_append_n(out, attr_out, "...", 3, attr);
             }
         }
     } else {
+        // too short, pad to width
         const ssize_t diff = (width.w - w);
         const ssize_t pad_left =
             (width.align == IC_ALIGN_RIGHT ? diff : (width.align == IC_ALIGN_LEFT ? 0 : diff / 2));
@@ -735,7 +819,7 @@ static void bbcode_restrict_width(ssize_t start, width_t width, stringbuf_t* out
                                           : (width.align == IC_ALIGN_RIGHT ? 0 : diff - pad_left));
         if (width.fill != 0 && pad_left > 0) {
             const attr_t attr = attrbuf_attr_at(attr_out, start);
-            for (ssize_t i = 0; i < pad_left; i++) {
+            for (ssize_t i = 0; i < pad_left; i++) {  // todo: optimize
                 (void)sbuf_insert_char_at(out, width.fill, start);
             }
             attrbuf_insert_at(attr_out, start, pad_left, attr);
@@ -745,12 +829,16 @@ static void bbcode_restrict_width(ssize_t start, width_t width, stringbuf_t* out
             char buf[2];
             buf[0] = width.fill;
             buf[1] = 0;
-            for (ssize_t i = 0; i < pad_right; i++) {
+            for (ssize_t i = 0; i < pad_right; i++) {  // todo: optimize
                 (void)attrbuf_append_n(out, attr_out, buf, 1, attr);
             }
         }
     }
 }
+
+//---------------------------------------------------------
+// Print
+//---------------------------------------------------------
 
 static ssize_t bbcode_process_tag(bbcode_t* bb, const char* s, const ssize_t nesting_base,
                                   stringbuf_t* out, attrbuf_t* attr_out, attr_t* cur_attr) {
@@ -781,8 +869,10 @@ static ssize_t bbcode_process_tag(bbcode_t* bb, const char* s, const ssize_t nes
     }
     if (open) {
         if (!ispre) {
+            // open tag
             *cur_attr = bbcode_open(bb, sbuf_len(out), &tag, *cur_attr);
         } else {
+            // scan pre to end tag
             attr_t attr = attr_update_with(*cur_attr, tag.attr);
             char pre[132];
             if (snprintf(pre, 132, "[/%s]", idbuf) < ssizeof(pre)) {
@@ -798,6 +888,7 @@ static ssize_t bbcode_process_tag(bbcode_t* bb, const char* s, const ssize_t nes
             }
         }
     } else {
+        // pop the tag
         tag_t prev;
         if (bbcode_close(bb, nesting_base, tag.name, &prev)) {
             *cur_attr = prev.attr;
@@ -838,6 +929,7 @@ ic_private void bbcode_append(bbcode_t* bb, const char* s, stringbuf_t* out, att
             (void)attrbuf_append_n(out, attr_out, s + i, nobb, attr);
         }
         i += nobb;
+        // tag
         if (s[i] == '[') {
             i += bbcode_process_tag(bb, s + i, base, out, attr_out, &attr);
         } else if (s[i] == '\\') {
@@ -852,6 +944,7 @@ ic_private void bbcode_append(bbcode_t* bb, const char* s, stringbuf_t* out, att
             }
         }
     }
+    // pop unclosed openings
     assert(bb->tags_nesting >= base);
     while (bb->tags_nesting > base) {
         bbcode_tag_pop(bb, NULL);
@@ -899,25 +992,9 @@ ic_private ssize_t bbcode_column_width(bbcode_t* bb, const char* s) {
     if (bb->vout == NULL) {
         return str_column_width(s);
     }
-    const ssize_t term_width = (bb->term != NULL ? term_get_width(bb->term) : 0);
-    for (ssize_t i = 0; i < BBCODE_WIDTH_CACHE; i++) {
-        if (bb->width_cache[i].text != NULL && bb->width_cache[i].term_width == term_width &&
-            strcmp(bb->width_cache[i].text, s) == 0) {
-            return bb->width_cache[i].width;
-        }
-    }
     assert(sbuf_len(bb->vout) == 0);
     bbcode_append(bb, s, bb->vout, NULL);
     const ssize_t w = str_column_width(sbuf_string(bb->vout));
     sbuf_clear(bb->vout);
-    char* text = mem_strdup(bb->mem, s);
-    if (text != NULL) {
-        const ssize_t i = bb->width_cache_next;
-        bb->width_cache_next = (i + 1) % BBCODE_WIDTH_CACHE;
-        mem_free(bb->mem, bb->width_cache[i].text);
-        bb->width_cache[i].text = text;
-        bb->width_cache[i].term_width = term_width;
-        bb->width_cache[i].width = w;
-    }
     return w;
 }

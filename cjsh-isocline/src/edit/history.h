@@ -31,22 +31,22 @@
 #ifndef IC_HISTORY_H
 #define IC_HISTORY_H
 
-#include <stdint.h>
 #include <sys/stat.h>
 #include <time.h>
 
 #include "common.h"
 #include "isocline.h"
 
+//-------------------------------------------------------------
+// History
+//-------------------------------------------------------------
+
 struct history_s;
 typedef struct history_s history_t;
 
-struct history_store_s;
-typedef struct history_store_s history_store_t;
-
 typedef struct history_metadata_s {
-    const char* key;
-    const char* value;
+    char* key;
+    char* value;
 } history_metadata_t;
 
 typedef struct history_entry_s {
@@ -54,15 +54,6 @@ typedef struct history_entry_s {
     history_metadata_t* metadata;
     ssize_t metadata_count;
     ssize_t metadata_capacity;
-    const char* cached_cwd;
-    const char* cached_timestamp;
-    const char* cached_frequency;
-    const char* cached_code;
-    uint64_t identity_hash;
-    size_t raw_offset;  // File range of the record. Both are zero for an unsaved entry.
-    size_t raw_end;
-    bool foreign;  // Another shell wrote the record, so only the user or the file limit removes it.
-    bool counted;  // The command line is not empty, so the record counts toward the file limit.
 } history_entry_t;
 
 typedef struct history_snapshot_s {
@@ -75,11 +66,7 @@ typedef struct history_snapshot_s {
     bool allow_duplicates;
     size_t directory_revision;
     ssize_t max_entries;
-    history_store_t* store;
     history_entry_t* entries;
-    ssize_t* filtered_indices;
-    ssize_t filtered_count;
-    history_entry_t pending_entry;
     ssize_t count;
     ssize_t capacity;
 } history_snapshot_t;
@@ -98,15 +85,9 @@ ic_private bool history_enable_directory_parents(history_t* h, bool enable);
 ic_private bool history_directory_parents_is_enabled(const history_t* h);
 ic_private bool history_set_directory(history_t* h, const char* directory);
 ic_private bool history_matches_directory(const history_t* h, const char* directory);
-ic_private bool history_visit_entries(history_t* h, ic_history_visit_fun_t* visitor, void* arg,
-                                      bool newest_first);
-ic_private const char* history_get_filename(const history_t* h);
+ic_private ssize_t history_count(const history_t* h);
 
 ic_private void history_load_from(history_t* h, const char* fname, long max_entries);
-ic_private void history_set_file_limit(history_t* h, long max_records);
-ic_private void history_apply_file_limit(history_t* h);
-ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count);
-ic_private bool history_remove_from_file(alloc_t* mem, const char* fname, ssize_t n, ssize_t count);
 
 ic_private bool history_push(history_t* h, const char* entry);
 ic_private bool history_push_with_metadata(history_t* h, const char* entry,
@@ -116,8 +97,15 @@ ic_private void history_begin_edit(history_t* h);
 ic_private void history_end_edit(history_t* h, const char* entry);
 ic_private bool history_enable_auto_add(history_t* h, bool enable);
 ic_private bool history_update(history_t* h, const char* entry);
+ic_private const char* history_get(const history_t* h, ssize_t n);
 ic_private void history_remove_last(history_t* h);
 ic_private const char* history_entry_get_metadata(const history_entry_t* entry, const char* key);
+
+ic_private bool history_search(const history_t* h, ssize_t from, const char* search, bool backward,
+                               ssize_t* hidx, ssize_t* hpos);
+
+ic_private bool history_search_prefix(const history_t* h, ssize_t from, const char* prefix,
+                                      bool backward, ssize_t* hidx);
 
 ic_private bool history_snapshot_load(history_t* h, history_snapshot_t* snap, bool dedup);
 ic_private bool history_snapshot_refresh(history_t* h, history_snapshot_t* snap, bool dedup);
@@ -133,9 +121,18 @@ typedef struct history_match_s {
     ssize_t match_len;  // length of match
 } history_match_t;
 
+ic_private bool history_fuzzy_search(const history_t* h, const char* query,
+                                     history_match_t* matches, ssize_t max_matches,
+                                     ssize_t* match_count, bool* metadata_filter_applied);
+
 ic_private bool history_snapshot_fuzzy_search(const history_t* h, const history_snapshot_t* snap,
                                               const char* query, history_match_t* matches,
                                               ssize_t max_matches, ssize_t* match_count,
                                               bool* metadata_filter_applied, bool case_sensitive);
+
+ic_private bool history_fuzzy_search_with_case(const history_t* h, const char* query,
+                                               history_match_t* matches, ssize_t max_matches,
+                                               ssize_t* match_count, bool* metadata_filter_applied,
+                                               bool case_sensitive);
 
 #endif  // IC_HISTORY_H

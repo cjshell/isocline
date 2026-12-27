@@ -45,12 +45,20 @@
 #include "common.h"
 #include "stringbuf.h"
 
+//-------------------------------------------------------------
+// In place growable utf-8 strings
+//-------------------------------------------------------------
+
 struct stringbuf_s {
     char* buf;
     ssize_t buflen;
     ssize_t count;
     alloc_t* mem;
 };
+
+//-------------------------------------------------------------
+// String column width
+//-------------------------------------------------------------
 
 // column width of a utf8 single character sequence using internal Unicode data.
 static ssize_t utf8_char_width(const char* s, ssize_t n) {
@@ -187,7 +195,11 @@ static ssize_t char_column_width(const char* s, ssize_t n) {
         return 1;  // printable ASCII needs neither UTF-8 decoding nor Unicode tables
     } else {
         ssize_t w = utf8_char_width(s, n);
+#ifdef _WIN32
+        return (w <= 0 ? 1 : w);  // windows console seems to use at least one column
+#else
         return w;
+#endif
     }
 }
 
@@ -245,6 +257,10 @@ ic_private ssize_t str_take_while_fit(const char* s, ssize_t max_width) {
     return pos;
 }
 
+//-------------------------------------------------------------
+// String navigation
+//-------------------------------------------------------------
+
 // get offset of the previous codepoint. does not skip back over CSI sequences.
 ic_private ssize_t str_prev_ofs(const char* s, ssize_t pos, ssize_t* width) {
     ssize_t ofs = 0;
@@ -274,7 +290,7 @@ ic_private ssize_t str_prev_ofs(const char* s, ssize_t pos, ssize_t* width) {
         }
     }
     if (width != NULL) {
-        *width = (ofs > 0 ? char_column_width(s + (pos - ofs), ofs) : 0);
+        *width = char_column_width(s + (pos - ofs), ofs);
     }
     return ofs;
 }
@@ -328,6 +344,7 @@ ic_private bool skip_esc(const char* s, ssize_t len, ssize_t* esclen) {
         }
         return true;
     }
+    return false;
 }
 
 // Offset to the next codepoint, treats CSI escape sequences as a single code
@@ -376,6 +393,10 @@ static ssize_t str_limit_to_length(const char* s, ssize_t n) {
     return i;
 }
 
+//-------------------------------------------------------------
+// String searching prev/next word, line, ws_word
+//-------------------------------------------------------------
+
 static ssize_t str_find_backward(const char* s, ssize_t len, ssize_t pos,
                                  ic_is_char_class_fun_t* match, bool skip_immediate_matches) {
     if (pos > len) {
@@ -400,6 +421,7 @@ static ssize_t str_find_backward(const char* s, ssize_t len, ssize_t pos,
             i -= prev;
         } while (i > 0);
     }
+    // find match
     do {
         ssize_t prev = str_prev_ofs(s, i, NULL);
         if (prev <= 0) {
@@ -441,6 +463,7 @@ static ssize_t str_find_forward(const char* s, ssize_t len, ssize_t pos,
             i += next;
         } while (i < len);
     }
+    // and then look
     do {
         next = str_next_ofs(s, len, i, NULL);
         if (next <= 0) {
@@ -494,12 +517,11 @@ static ssize_t str_find_ws_word_end(const char* s, ssize_t len, ssize_t pos) {
     return (end < 0 ? len : end);
 }
 
-// Only the editable input and its previews use caret buffers. Menus use fixed columns.
-static bool str_wrap_words(const char* s) {
-    return ic_word_wrap_is_enabled() && caret_buffer_end(s) != NULL;
-}
+//-------------------------------------------------------------
+// String row/column iteration
+//-------------------------------------------------------------
 
-// Invoke a function for each terminal row and return the row count.
+// invoke a function for each terminal row; returns total row count.
 static ssize_t str_for_each_row(const char* s, ssize_t len, ssize_t termw, ssize_t promptw,
                                 ssize_t cpromptw, ssize_t wrap_marker_width, row_fun_t* fun,
                                 const void* arg, void* res) {
@@ -512,7 +534,6 @@ static ssize_t str_for_each_row(const char* s, ssize_t len, ssize_t termw, ssize
     ssize_t rcol = 0;
     ssize_t rstart = 0;
     ssize_t startw = promptw;
-    const bool wrap_words = termw > 0 && str_wrap_words(s);
     for (i = 0; i < len;) {
         ssize_t w;
         ssize_t next = str_next_ofs(s, len, i, &w);
@@ -521,21 +542,12 @@ static ssize_t str_for_each_row(const char* s, ssize_t len, ssize_t termw, ssize
             assert(false);
             break;
         }
-        // Treat a word as one unit if it fits on a continuation row.
-        if (wrap_words && i > rstart && ic_char_is_white(s + i - 1, 1) &&
-            !ic_char_is_white(s + i, 1)) {
-            const ssize_t word_len = str_find_ws_word_end(s, len, i) - i;
-            const ssize_t word_width = str_column_width_n(s + i, word_len);
-            if (cpromptw + word_width + wrap_marker_width <= termw) {
-                next = word_len;
-                w = word_width;
-            }
-        }
         startw = (rcount == 0 ? promptw : cpromptw);
         // Reserve the marker's display width. Without a marker, text can fill the final
         // column and its following cursor belongs on the next row.
         ssize_t termcol = rcol + w + startw + wrap_marker_width;
         if (termw > 0 && i != 0 && termcol > termw && (wrap_marker_width || w > 0)) {
+            // wrap
             if (fun != NULL) {
                 if (fun(s, rcount, rstart, i - rstart, startw, true, arg, res)) {
                     return rcount;
@@ -547,6 +559,7 @@ static ssize_t str_for_each_row(const char* s, ssize_t len, ssize_t termw, ssize
             startw = cpromptw;
         }
         if (s[i] == '\n') {
+            // newline
             if (fun != NULL) {
                 if (fun(s, rcount, rstart, i - rstart, startw, false, arg, res)) {
                     return rcount;
@@ -579,6 +592,10 @@ static ssize_t str_for_each_row(const char* s, ssize_t len, ssize_t termw, ssize
     return rcount + 1;
 }
 
+//-------------------------------------------------------------
+// String: get row/column position
+//-------------------------------------------------------------
+
 static bool str_get_current_pos_iter(const char* s, ssize_t row, ssize_t row_start, ssize_t row_len,
                                      ssize_t startw, bool is_wrap, const void* arg, void* res) {
     ic_unused(is_wrap);
@@ -587,6 +604,7 @@ static bool str_get_current_pos_iter(const char* s, ssize_t row, ssize_t row_sta
     ssize_t pos = *((ssize_t*)arg);
 
     if (pos >= row_start && pos <= (row_start + row_len)) {
+        // found the cursor row
         rc->row_start = row_start;
         rc->row_len = row_len;
         rc->row = row;
@@ -600,6 +618,8 @@ static bool str_get_current_pos_iter(const char* s, ssize_t row, ssize_t row_sta
             // normal last position is right after the last character
             rc->last_on_row = (pos >= row_start + row_len);
         }
+        // debug_msg("edit; pos iter: pos: %zd (%c), row_start: %zd, rowlen:
+        // %zd\n", pos, s[pos], row_start, row_len);
     }
     return false;  // always continue to count all rows
 }
@@ -610,11 +630,15 @@ static ssize_t str_get_rc_at_pos(const char* s, ssize_t len, ssize_t termw, ssiz
     memset(rc, 0, sizeof(*rc));
     ssize_t rows = str_for_each_row(s, len, termw, promptw, cpromptw, wrap_marker_width,
                                     &str_get_current_pos_iter, &pos, rc);
+    // debug_msg("edit: current pos: (%d, %d) %s %s\n", rc->row, rc->col,
+    // rc->first_on_row ? "first" : "", rc->last_on_row ? "last" : "");
     return rows;
 }
 
+//-------------------------------------------------------------
 // String: get row/column position for a resized terminal
 // with potentially "hard-wrapped" rows
+//-------------------------------------------------------------
 typedef struct wrapped_arg_s {
     ssize_t pos;
     ssize_t newtermw;
@@ -633,11 +657,12 @@ static bool str_get_current_wrapped_pos_iter(const char* s, ssize_t row, ssize_t
     wrowcol_t* wrc = (wrowcol_t*)res;
     const wrapped_arg_t* warg = (const wrapped_arg_t*)arg;
 
-    // iterate through the row and record the position and hard-wraps
+    // iterate through the row and record the postion and hard-wraps
     ssize_t hwidth = startw;
     ssize_t i = 0;
     while (i <= row_len) {  // include rowlen as the cursor position can be just
                             // after the last character
+        // get next position and column width
         ssize_t cw;
         ssize_t next;
         bool is_cursor = (warg->pos == row_start + i);
@@ -661,6 +686,7 @@ static bool str_get_current_wrapped_pos_iter(const char* s, ssize_t row, ssize_t
             next++;  // ensure we terminate (as we go up to rowlen)
         }
 
+        // did we find our position?
         if (is_cursor) {
             debug_msg("str: found position: row: %zd, hrows: %zd\n", row, wrc->hrows);
             wrc->rc.row_start = row_start;
@@ -671,6 +697,7 @@ static bool str_get_current_wrapped_pos_iter(const char* s, ssize_t row, ssize_t
             wrc->rc.last_on_row = (i + next >= row_len - (is_wrap ? 1 : 0));
         }
 
+        // advance
         hwidth += cw;
         i += next;
     }
@@ -695,13 +722,20 @@ static ssize_t str_get_wrapped_rc_at_pos(const char* s, ssize_t len, ssize_t ter
     return (rows + wrc.hrows);
 }
 
+//-------------------------------------------------------------
+// Set position
+//-------------------------------------------------------------
+
 static bool str_set_pos_iter(const char* s, ssize_t row, ssize_t row_start, ssize_t row_len,
                              ssize_t startw, bool is_wrap, const void* arg, void* res) {
+    ic_unused(arg);
+    ic_unused(is_wrap);
     ic_unused(startw);
     rowcol_t* rc = (rowcol_t*)arg;
     if (rc->row != row) {
         return false;  // keep searching
     }
+    // we found our row
     ssize_t col = 0;
     ssize_t i = row_start;
     ssize_t end = row_start + row_len;
@@ -713,10 +747,6 @@ static bool str_set_pos_iter(const char* s, ssize_t row, ssize_t row_start, ssiz
         }
         i += next;
         col += cw;
-    }
-    // The position after a soft wrap belongs to the next row.
-    if (is_wrap && i == end && i > row_start && str_wrap_words(s)) {
-        i -= str_prev_ofs(s, i, NULL);
     }
     *((ssize_t*)res) = i;
     return true;  // stop iteration
@@ -735,6 +765,9 @@ static ssize_t str_get_pos_at_rc(const char* s, ssize_t len, ssize_t termw, ssiz
     return pos;
 }
 
+//-------------------------------------------------------------
+// String buffer
+//-------------------------------------------------------------
 static bool sbuf_ensure_extra(stringbuf_t* s, ssize_t extra) {
     const ssize_t maxlen = (ssize_t)(SIZE_MAX / 2) - 1;  // reserve the terminating zero
     if (extra < 0 || s->count > maxlen - extra) {
@@ -800,16 +833,13 @@ ic_private stringbuf_t* sbuf_new(alloc_t* mem) {
     return sbuf;
 }
 
-// free the sbuf and return the current string buffer as the result. An empty sbuf gives "",
-// so NULL is always an error.
+// free the sbuf and return the current string buffer as the result
 ic_private char* sbuf_free_dup(stringbuf_t* sbuf) {
     if (sbuf == NULL) {
         return NULL;
     }
     char* s = NULL;
-    if (sbuf->buf == NULL) {
-        s = mem_strdup(sbuf->mem, "");
-    } else {
+    if (sbuf->buf != NULL) {
         s = mem_realloc_tp(sbuf->mem, char, sbuf->buf, sbuf_len(sbuf) + 1);
         if (s == NULL) {
             s = sbuf->buf;
@@ -985,6 +1015,10 @@ ic_private ssize_t sbuf_next_ofs(stringbuf_t* sbuf, ssize_t pos, ssize_t* cwidth
     return str_next_ofs(sbuf->buf, sbuf->count, pos, cwidth);
 }
 
+static ssize_t sbuf_prev_ofs(stringbuf_t* sbuf, ssize_t pos, ssize_t* cwidth) {
+    return str_prev_ofs(sbuf->buf, pos, cwidth);
+}
+
 ic_private ssize_t sbuf_next(stringbuf_t* sbuf, ssize_t pos, ssize_t* cwidth) {
     ssize_t ofs = sbuf_next_ofs(sbuf, pos, cwidth);
     if (ofs <= 0) {
@@ -995,7 +1029,7 @@ ic_private ssize_t sbuf_next(stringbuf_t* sbuf, ssize_t pos, ssize_t* cwidth) {
 }
 
 ic_private ssize_t sbuf_prev(stringbuf_t* sbuf, ssize_t pos, ssize_t* cwidth) {
-    ssize_t ofs = str_prev_ofs(sbuf->buf, pos, cwidth);
+    ssize_t ofs = sbuf_prev_ofs(sbuf, pos, cwidth);
     if (ofs <= 0) {
         return -1;
     }
@@ -1004,7 +1038,7 @@ ic_private ssize_t sbuf_prev(stringbuf_t* sbuf, ssize_t pos, ssize_t* cwidth) {
 }
 
 ic_private ssize_t sbuf_delete_char_before(stringbuf_t* sbuf, ssize_t pos) {
-    ssize_t n = str_prev_ofs(sbuf->buf, pos, NULL);
+    ssize_t n = sbuf_prev_ofs(sbuf, pos, NULL);
     if (n <= 0) {
         return 0;
     }
@@ -1027,7 +1061,7 @@ ic_private ssize_t sbuf_swap_char(stringbuf_t* sbuf, ssize_t pos) {
     if (next <= 0) {
         return 0;
     }
-    ssize_t prev = str_prev_ofs(sbuf->buf, pos, NULL);
+    ssize_t prev = sbuf_prev_ofs(sbuf, pos, NULL);
     if (prev <= 0) {
         return 0;
     }
@@ -1092,6 +1126,9 @@ ic_private ssize_t sbuf_get_wrapped_rc_at_pos(stringbuf_t* sbuf, ssize_t termw, 
 ic_private ssize_t sbuf_for_each_row(stringbuf_t* sbuf, ssize_t termw, ssize_t promptw,
                                      ssize_t cpromptw, ssize_t wrap_marker_width, row_fun_t* fun,
                                      void* arg, void* res) {
+    if (sbuf == NULL) {
+        return 0;
+    }
     return str_for_each_row(sbuf->buf, sbuf->count, termw, promptw, cpromptw, wrap_marker_width,
                             fun, arg, res);
 }
@@ -1110,12 +1147,15 @@ ic_private char* sbuf_strdup_from_utf8(stringbuf_t* sbuf) {
     for (ssize_t i = 0; i < len;) {
         ssize_t ofs = sbuf_next_ofs(sbuf, i, NULL);
         if (ofs <= 0) {
+            // invalid input
             break;
         } else if (ofs == 1) {
+            // regular character
             s[dest++] = sbuf->buf[i];
         } else if (sbuf->buf[i] == '\x1B') {
             // skip escape sequences
         } else {
+            // decode unicode
             ssize_t nread;
             unicode_t uchr = unicode_from_qutf8((const uint8_t*)(sbuf->buf + i), ofs, &nread);
             uint8_t c;
@@ -1128,6 +1168,7 @@ ic_private char* sbuf_strdup_from_utf8(stringbuf_t* sbuf) {
                 s[dest++] = (char)uchr;
             } else {
                 // Skip unsupported unicode characters to keep output best-effort.
+                // todo: convert according to locale?
             }
         }
         i += ofs;
@@ -1135,6 +1176,22 @@ ic_private char* sbuf_strdup_from_utf8(stringbuf_t* sbuf) {
     assert(dest <= len);
     s[dest] = 0;
     return s;
+}
+
+//-------------------------------------------------------------
+// String helpers
+//-------------------------------------------------------------
+
+ic_public long ic_prev_char(const char* s, long pos) {
+    ssize_t len = ic_strlen(s);
+    if (pos < 0 || pos > len) {
+        return -1;
+    }
+    ssize_t ofs = str_prev_ofs(s, pos, NULL);
+    if (ofs <= 0) {
+        return -1;
+    }
+    return (pos - ofs);
 }
 
 ic_public long ic_next_char(const char* s, long pos) {
@@ -1156,6 +1213,11 @@ ic_public bool ic_char_is_white(const char* s, long len) {
     }
     const char c = *s;
     return (c == ' ' || c == '\t' || c == '\n' || c == '\r');
+}
+
+// Convenience: character class for non-whitespace `[^ \t\r\n]`.
+ic_public bool ic_char_is_nonwhite(const char* s, long len) {
+    return !ic_char_is_white(s, len);
 }
 
 static const char* parse_decimal_prefix(const char* s, ssize_t* out) {
@@ -1225,6 +1287,33 @@ ic_public bool ic_char_is_nonseparator(const char* s, long len) {
     return !ic_char_is_separator(s, len);
 }
 
+// Convenience: character class for digits (`[0-9]`).
+ic_public bool ic_char_is_digit(const char* s, long len) {
+    if (s == NULL || len != 1) {
+        return false;
+    }
+    const char c = *s;
+    return (c >= '0' && c <= '9');
+}
+
+// Convenience: character class for hexadecimal digits (`[A-Fa-f0-9]`).
+ic_public bool ic_char_is_hexdigit(const char* s, long len) {
+    if (s == NULL || len != 1) {
+        return false;
+    }
+    const char c = *s;
+    return ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'));
+}
+
+// Convenience: character class for letters (`[A-Za-z]` and any unicode > 0x80).
+ic_public bool ic_char_is_letter(const char* s, long len) {
+    if (s == NULL || len <= 0) {
+        return false;
+    }
+    const char c = *s;
+    return ((uint8_t)c >= 0x80 || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+}
+
 // Convenience: character class for identifier letters (`[A-Za-z0-9_-]` and any
 // unicode > 0x80).
 ic_public bool ic_char_is_idletter(const char* s, long len) {
@@ -1245,6 +1334,34 @@ ic_public bool ic_char_is_filename_letter(const char* s, long len) {
     return ((uint8_t)c >= 0x80 || (strchr(" \t\r\n`@$><=;|&{}()[]", c) == NULL));
 }
 
+// Convenience: If this is a token start, returns the length (or <= 0 if not
+// found).
+ic_public long ic_is_token(const char* s, long pos, ic_is_char_class_fun_t* is_token_char) {
+    if (s == NULL || pos < 0 || is_token_char == NULL) {
+        return -1;
+    }
+    ssize_t len = ic_strlen(s);
+    if (pos >= len) {
+        return -1;
+    }
+    const ssize_t previous = str_prev_ofs(s, pos, NULL);
+    if (previous > 0 && is_token_char(s + pos - previous, (long)previous)) {
+        return -1;  // token start?
+    }
+    ssize_t i = pos;
+    while (i < len) {
+        ssize_t next = str_next_ofs(s, len, i, NULL);
+        if (next <= 0) {
+            return -1;
+        }
+        if (!is_token_char(s + i, (long)next)) {
+            break;
+        }
+        i += next;
+    }
+    return (i - pos);
+}
+
 static int ic_strncmp(const char* s1, const char* s2, ssize_t n) {
     return strncmp(s1, s2, to_size_t(n));
 }
@@ -1257,6 +1374,39 @@ ic_private ssize_t ic_count_end_overlap(const char* s, const char* postfix) {
     for (ssize_t count = ic_strlen(postfix); count > 0; count--) {
         if (count <= slen && ic_strncmp(&s[slen - count], postfix, count) == 0) {
             return count;
+        }
+    }
+    return 0;
+}
+
+// Convenience: Does this match the specified token?
+// Ensures not to match prefixes or suffixes, and returns the length of the
+// match (in bytes). E.g.
+// `ic_match_token("function",0,&ic_char_is_letter,"fun")` returns 0.
+ic_public long ic_match_token(const char* s, long pos, ic_is_char_class_fun_t* is_token_char,
+                              const char* token) {
+    long n = ic_is_token(s, pos, is_token_char);
+    if (n > 0 && token != NULL && n == ic_strlen(token) && ic_strncmp(s + pos, token, n) == 0) {
+        return n;
+    } else {
+        return 0;
+    }
+}
+
+// Convenience: Do any of the specified tokens match?
+// Ensures not to match prefixes or suffixes, and returns the length of the
+// match (in bytes). Ensures not to match prefixes or suffixes. E.g.
+// `ic_match_any_token("function",0,&ic_char_is_letter,{"fun","func",NULL})`
+// returns 0.
+ic_public long ic_match_any_token(const char* s, long pos, ic_is_char_class_fun_t* is_token_char,
+                                  const char** tokens) {
+    long n = ic_is_token(s, pos, is_token_char);
+    if (n <= 0 || tokens == NULL) {
+        return 0;
+    }
+    for (const char** token = tokens; *token != NULL; token++) {
+        if (n == ic_strlen(*token) && ic_strncmp(s + pos, *token, n) == 0) {
+            return n;
         }
     }
     return 0;

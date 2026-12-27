@@ -38,6 +38,10 @@
 #include "stringbuf.h"
 #include "term.h"
 
+//-------------------------------------------------------------
+// Attributes
+//-------------------------------------------------------------
+
 ic_private attr_t attr_none(void) {
     attr_t attr;
     memset(&attr, 0, sizeof(attr));
@@ -247,6 +251,9 @@ ic_private attr_t attr_from_esc_sgr(const char* s, ssize_t len) {
     return len == 3 ? attr_default() : attr_from_sgr(s + 2, len - 3);
 }
 
+//-------------------------------------------------------------
+// Attribute buffer
+//-------------------------------------------------------------
 struct attrbuf_s {
     attr_t* attrs;
     ssize_t capacity;
@@ -308,6 +315,8 @@ ic_private ssize_t attrbuf_len(attrbuf_t* ab) {
 }
 
 ic_private const attr_t* attrbuf_attrs(attrbuf_t* ab, ssize_t expected_len) {
+    assert(expected_len <= ab->count);
+    // expand if needed
     if (ab->count < expected_len) {
         if (!attrbuf_ensure_capacity(ab, expected_len)) {
             return NULL;
@@ -327,13 +336,15 @@ static void attrbuf_update_set_at(attrbuf_t* ab, ssize_t pos, ssize_t count, att
         return;
     }
     ssize_t i;
-    // initialize if end is beyond the count
+    // initialize if end is beyond the count (todo: avoid duplicate init and set
+    // if update==false?)
     if (ab->count < end) {
         for (i = ab->count; i < end; i++) {
             ab->attrs[i] = attr_none();
         }
         ab->count = end;
     }
+    // fill pos to end with attr
     for (i = pos; i < end; i++) {
         ab->attrs[i] = (update ? attr_update_with(ab->attrs[i], attr) : attr);
     }
@@ -365,16 +376,13 @@ ic_private ssize_t attrbuf_append_n(stringbuf_t* sb, attrbuf_t* ab, const char* 
     if (s == NULL || len == 0) {
         return sbuf_len(sb);
     }
-    if (ab != NULL && !attrbuf_ensure_extra(ab, len)) {
-        return sbuf_len(sb);
-    }
-    // Both buffers keep the same length when the text does not fit.
-    const ssize_t start = sbuf_len(sb);
-    const ssize_t end = sbuf_append_n(sb, s, len);
     if (ab != NULL) {
-        attrbuf_set_at(ab, ab->count, sbuf_len(sb) - start, attr);
+        if (!attrbuf_ensure_extra(ab, len)) {
+            return sbuf_len(sb);
+        }
+        attrbuf_set_at(ab, ab->count, len, attr);
     }
-    return end;
+    return sbuf_append_n(sb, s, len);
 }
 
 ic_private attr_t attrbuf_attr_at(attrbuf_t* ab, ssize_t pos) {

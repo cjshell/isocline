@@ -36,6 +36,11 @@
 #include "common.h"
 #include "keycodes.h"
 
+//-------------------------------------------------------------
+// TTY/Keyboard input
+//-------------------------------------------------------------
+
+// Key code
 typedef ic_keycode_t code_t;
 
 typedef enum tty_mouse_action_e {
@@ -55,6 +60,7 @@ typedef struct tty_mouse_event_s {
     code_t modifiers;
 } tty_mouse_event_t;
 
+// TTY interface
 struct tty_s;
 typedef struct tty_s tty_t;
 struct stringbuf_s;
@@ -92,14 +98,11 @@ ic_private bool code_is_unicode(code_t c, unicode_t* uchr);
 ic_private bool code_is_virt_key(code_t c);
 
 ic_private bool tty_term_resize_event(tty_t* tty);  // did the terminal resize?
+ic_private bool tty_async_stop(const tty_t* tty);   // unblock the read asynchronously
 ic_private void tty_set_esc_delay(tty_t* tty, long initial_delay_ms, long followup_delay_ms);
 ic_private void tty_set_last_mouse_event(tty_t* tty, const tty_mouse_event_t* event);
 ic_private void tty_clear_last_mouse_event(tty_t* tty);
 ic_private bool tty_get_last_mouse_event(const tty_t* tty, tty_mouse_event_t* event);
-// Focus state from CSI I and CSI O reports. A terminal without reports stays focused.
-// A key read also sets the state to focused.
-ic_private void tty_set_focus_lost(tty_t* tty, bool lost);
-ic_private bool tty_focus_lost(const tty_t* tty);
 
 // shared between tty.c and tty_esc.c: low level character push
 ic_private void tty_cpush_char(tty_t* tty, uint8_t c);
@@ -115,11 +118,13 @@ ic_private bool tty_read_esc_response_with_timeout(tty_t* tty, char esc_start, b
                                                    tty_response_fun_t* matches, void* arg,
                                                    long initial_timeout_ms);
 
+//-------------------------------------------------------------
 // Key codes: a code_t is 32 bits.
 // we use the bottom 24 (nah, 21) bits for unicode (up to x0010FFFF)
 // The codes after x01000000 are for virtual keys
 // and events use  x02000000.
 // The top 4 bits are used for modifiers.
+//-------------------------------------------------------------
 
 #define KEY_MOD_SHIFT IC_KEY_MOD_SHIFT
 #define KEY_MOD_ALT IC_KEY_MOD_ALT

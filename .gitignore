@@ -1,4 +1,4 @@
-# CMake build directories and files
+# CMake build directories and generated files
 /build/
 /CMakeFiles/
 /CMakeCache.txt
@@ -9,16 +9,26 @@
 /compile_commands.json
 /CTestTestfile.cmake
 
+# Documentation build outputs
+/docs/site/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
 # Generated binaries and libraries
 /example
 /history.txt
 /test_colors
 /libisocline.a
+/SHA256SUMS
+/isocline-*-source.tar.gz
 
 # Common compiler outputs
 *.o
 *.a
 *.so
+*.so.*
 *.dylib
 *.dll
 *.exe

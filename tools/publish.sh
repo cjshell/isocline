@@ -34,12 +34,25 @@ if [[ $release == false ]]; then
     echo "Isocline $TAG already exists."
     exit 0
 fi
+
+archive="isocline-$TAG-source.tar.gz"
+git archive --format=tar.gz --prefix="isocline-$TAG/" -o "$archive" "$TAG"
+
 if [[ -z $release ]]; then
-    gh release create "$TAG" -R "$repo" --verify-tag --draft --title "Isocline $TAG" \
-        --notes "Built from [cjsh $TAG](https://github.com/cjshell/cjsh/releases/tag/$TAG) at [`$source_commit`](https://github.com/cjshell/cjsh/tree/$source_commit/cjsh-isocline). Download isocline.h for the single-header library. The source archives include the CMake project."
+    notes=$(cat <<EOF
+Built from [cjsh $TAG](https://github.com/cjshell/cjsh/releases/tag/$TAG) at [\`$source_commit\`](https://github.com/cjshell/cjsh/tree/$source_commit/cjsh-isocline).
+
+- Download \`isocline.h\` for the single-header C11 library.
+- Download \`$archive\` for the full CMake, \`pkg-config\`, examples, and test tree.
+- Verify downloads with \`SHA256SUMS\`.
+- Read the [documentation](https://cjshell.github.io/isocline/) for integration guides and the C API reference.
+EOF
+    )
+    gh release create "$TAG" -R "$repo" --verify-tag --draft --title "Isocline $TAG" --notes "$notes"
 fi
-sha256sum isocline.h LICENSE THIRD_PARTY_NOTICES > SHA256SUMS
-gh release upload "$TAG" -R "$repo" --clobber isocline.h LICENSE THIRD_PARTY_NOTICES SHA256SUMS
+
+sha256sum isocline.h "$archive" LICENSE THIRD_PARTY_NOTICES > SHA256SUMS
+gh release upload "$TAG" -R "$repo" --clobber isocline.h "$archive" LICENSE THIRD_PARTY_NOTICES SHA256SUMS
 latest=$(gh api repos/cjshell/cjsh/releases/latest --jq .tag_name)
 if [[ $latest == "$TAG" ]]; then
     gh release edit "$TAG" -R "$repo" --draft=false --latest

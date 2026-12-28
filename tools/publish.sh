@@ -8,6 +8,7 @@ previous=$(git show HEAD:CJSH_COMMIT)
 repo=cjshell/isocline
 gh auth setup-git
 
+sync_branch=""
 if [[ -n $(git ls-remote --tags origin "refs/tags/$TAG") ]]; then
     git fetch --no-tags origin "refs/tags/$TAG"
     [[ $(git rev-parse 'FETCH_HEAD^{tree}') == "$TESTED_TREE" ]] || {
@@ -22,11 +23,24 @@ else
         git commit -m "Sync Isocline with cjsh $TAG ($source_commit)"
     fi
     refs=("HEAD:refs/tags/$TAG")
-    # An older release must never replace newer development sources.
+    # main is protected by locked-main; sync newer releases through a pull request.
     if [[ $comparison == ahead ]]; then
-        refs+=("HEAD:refs/heads/main")
+        sync_branch="sync/$TAG"
+        refs+=("HEAD:refs/heads/$sync_branch")
     fi
     git push --atomic origin "${refs[@]}"
+fi
+
+if [[ -n $sync_branch ]]; then
+    existing_pr=$(gh pr list -R "$repo" --head "$sync_branch" --state open --json number --jq '.[0].number // empty')
+    if [[ -z $existing_pr ]]; then
+        pr_url=$(gh pr create -R "$repo" --base main --head "$sync_branch" \
+            --title "Sync Isocline with cjsh $TAG" \
+            --body "Sync mirrored \`cjsh-isocline/\`, \`CJSH_COMMIT\`, \`VERSION\`, and \`isocline.h\` with [cjsh $TAG](https://github.com/cjshell/cjsh/releases/tag/$TAG) at \`$source_commit\`.")
+        existing_pr=${pr_url##*/}
+    fi
+    gh workflow run ci.yml -R "$repo" --ref "$sync_branch" || true
+    gh pr merge "$existing_pr" -R "$repo" --auto --squash || true
 fi
 
 release=$(gh release view "$TAG" -R "$repo" --json isDraft --jq .isDraft 2>/dev/null || true)

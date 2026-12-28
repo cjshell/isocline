@@ -45,7 +45,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("tools/prepare-release.sh", publish)
         self.assertIn("tools/test.sh", publish)
         self.assertIn("tools/publish.sh", publish)
+        self.assertIn("pull-requests: write", publish)
         self.assertIn("concurrency:", publish)
+
+        publish_script = (ROOT / "tools/publish.sh").read_text(encoding="utf-8")
+        self.assertNotIn("HEAD:refs/heads/main", publish_script)
+        self.assertIn("HEAD:refs/heads/$sync_branch", publish_script)
+        self.assertIn("gh pr create", publish_script)
 
     def test_deploy_docs_workflow(self):
         docs = (WORKFLOWS / "deploy-docs.yml").read_text(encoding="utf-8")

@@ -1,0 +1,57 @@
+name: Queue Caden's PRs
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, edited, auto_merge_enabled]
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: author-auto-merge
+  cancel-in-progress: false
+
+jobs:
+  queue:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Queue eligible pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            numbers=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].number')
+          else
+            numbers="$PR_NUMBER"
+          fi
+          for number in $numbers; do
+            pr=$(gh api "repos/$REPO/pulls/$number")
+            author=$(jq -r .user.login <<<"$pr")
+            queued=$(jq -r .auto_merge <<<"$pr")
+            if [[ "$author" != CadenFinley ]]; then
+              if [[ "$queued" != null ]]; then
+                gh pr merge "$number" --repo "$REPO" --disable-auto
+              fi
+              continue
+            fi
+            if ! jq -e '.state == "open" and .base.ref == "main" and (.draft | not)' <<<"$pr" >/dev/null; then
+              continue
+            fi
+            if [[ "$queued" != null ]]; then
+              continue
+            fi
+            head=$(jq -r .head.sha <<<"$pr")
+            state=$(gh pr view "$number" --repo "$REPO" --json mergeStateStatus --jq .mergeStateStatus)
+            gh pr merge "$number" --repo "$REPO" --auto --squash --match-head-commit "$head"
+          if [[ "$state" == CLEAN ]] && [[ $(gh api "repos/$REPO/pulls/$number" --jq .merged) == true ]]; then
+            gh workflow run ci.yml --repo "$REPO" --ref main
+            gh workflow run deploy-docs.yml --repo "$REPO" --ref main
+          fi
+          done

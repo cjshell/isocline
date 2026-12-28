@@ -1,4 +1,5 @@
 name: Publish Isocline
+
 on:
   push:
     branches: ['publish/v*']
@@ -18,7 +19,7 @@ concurrency:
 
 jobs:
   prepare:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.release.outputs.tag }}
@@ -34,19 +35,20 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           base=$(gh api repos/cjshell/isocline/commits/main --jq .sha)
           echo "base=$base" >> "$GITHUB_OUTPUT"
+
   test:
     needs: prepare
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         # Release jobs use the Intel pool. Regular CI tests Apple Silicon.
-        os: [ubuntu-latest, macos-15-intel]
+        os: [ubuntu-24.04, macos-15-intel]
     outputs:
       tree: ${{ steps.source.outputs.tree }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.base }}
           persist-credentials: false
@@ -58,18 +60,19 @@ jobs:
           bash tools/prepare-release.sh "$TAG"
           echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
       - run: bash tools/test.sh
+
   publish:
     needs: [prepare, test]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.base }}
           persist-credentials: false
-      - name: Publish the tested source and header
+      - name: Publish the tested source, archive, and header
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -84,3 +87,11 @@ jobs:
           if [[ $(gh api "$ref" --jq .object.sha) == "$GITHUB_SHA" ]]; then
             gh api --method DELETE "$ref"
           fi
+
+  docs:
+    needs: [prepare, publish]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/deploy-docs.yml
+    with:
+      source_ref: ${{ needs.prepare.outputs.tag }}

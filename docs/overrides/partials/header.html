@@ -1,0 +1,25 @@
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Site">
+    <button class="md-header__button md-icon" data-toggle="__drawer" aria-label="Open navigation">
+      {% include ".icons/octicons/three-bars-16.svg" %}
+    </button>
+    <a class="wordmark" href="{{ nav.homepage.url | url }}" aria-label="Isocline home" data-md-component="logo">
+      <span>isocline</span><span class="cursor" aria-hidden="true"></span>
+    </a>
+    <a class="release" href="https://github.com/cjshell/isocline/releases/tag/v{{ config.extra.release }}"
+       aria-label="Release v{{ config.extra.release }}">v{{ config.extra.release }}</a>
+    <div class="md-header__title" data-md-component="header-title">C Library Docs</div>
+    <button class="md-header__button md-icon" data-toggle="__search" aria-label="Search documentation">
+      {% include ".icons/octicons/search-16.svg" %}
+    </button>
+    {% include "partials/search.html" %}
+    <a href="{{ config.repo_url }}" class="repository md-icon" aria-label="Isocline on GitHub">
+      {% include ".icons/octicons/mark-github-16.svg" %}<span>GitHub</span>
+    </a>
+    {% include "partials/palette.html" %}
+    {% include "partials/javascripts/palette.html" %}
+  </nav>
+</header>
+<button class="back-to-top md-icon" type="button" aria-label="Back to top" title="Back to top" hidden>
+  {% include ".icons/octicons/arrow-up-16.svg" %}
+</button>

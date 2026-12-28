@@ -1,0 +1,111 @@
+site_name: Isocline Documentation
+site_description: 'A C11 interactive line editor library with fuzzy completion, syntax highlighting, multiline editing, and a single-header distribution.'
+site_author: 'Caden Finley'
+site_url: 'https://cjshell.github.io/isocline'
+
+docs_dir: src
+site_dir: site
+watch:
+  - ../VERSION
+  - ../CJSH_COMMIT
+  - ../cjsh-isocline/src/isocline.h
+  - ../cjsh-isocline/src/keybinding
+
+hooks:
+  - hooks/api_reference.py
+
+validation:
+  nav:
+    omitted_files: warn
+  links:
+    anchors: warn
+
+repo_name: 'cjshell/isocline'
+repo_url: 'https://github.com/cjshell/isocline'
+edit_uri: 'edit/main/docs/src/'
+
+copyright: '© 2021 Daan Leijen, © 2026 Caden Finley. Licensed under MIT License.'
+
+theme:
+  name: material
+  custom_dir: overrides
+  font: false
+  favicon: assets/favicon.svg
+  palette:
+    - scheme: slate
+      toggle:
+        icon: octicons/sun-16
+        name: Switch to light mode
+    - scheme: default
+      toggle:
+        icon: octicons/moon-16
+        name: Switch to dark mode
+  icon:
+    search: octicons/search-16
+    repo: octicons/mark-github-16
+  features:
+    - navigation.footer
+    - search.highlight
+    - content.code.copy
+    - toc.follow
+
+extra_css:
+  - assets/site.css
+extra_javascript:
+  - assets/site.js
+
+plugins:
+  - search
+
+markdown_extensions:
+  - toc:
+      title: On this page
+      toc_depth: 3
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - admonition
+  - pymdownx.details
+  - pymdownx.tabbed:
+      alternate_style: true
+  - attr_list
+  - md_in_html
+  - def_list
+  - tables
+  - footnotes
+  - pymdownx.keys
+
+nav:
+  - Get started:
+      - Overview: index.md
+      - Integration: how-to/integration.md
+      - Quick start: how-to/quick-start.md
+  - Guides:
+      - Completions and hints: guides/completions.md
+      - Highlighting and BBCode: guides/highlighting-and-bbcode.md
+      - Multiline and history: guides/multiline-and-history.md
+      - Key bindings and menus: guides/keybindings-and-menus.md
+      - Terminal and async: guides/terminal-and-async.md
+  - Reference:
+      - C API reference: reference/api.md
+      - Key codes and actions: reference/keycodes.md
+      - Examples: reference/examples.md
+      - Packaging: reference/packaging.md
+  - Resources:
+      - Releases: https://github.com/cjshell/isocline/releases
+      - CJ's Shell: https://github.com/cjshell/cjsh
+      - Report an issue: https://github.com/cjshell/cjsh/issues
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/cjshell/isocline
+    - icon: fontawesome/solid/globe
+      link: https://cadenfinley.com
+    - icon: fontawesome/solid/envelope
+      link: mailto:caden@cadenfinley.com
+      name: Email Caden Finley
+  generator: false

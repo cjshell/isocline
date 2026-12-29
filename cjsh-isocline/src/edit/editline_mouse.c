@@ -418,7 +418,8 @@ static bool edit_mouse_auto_resume_triggered_by_key(code_t key) {
         return false;
     }
 
-    if (key_no_mods == KEY_EVENT_FOCUS_IN) {
+    if (key_no_mods == KEY_EVENT_FOCUS_IN || key_no_mods == IC_KEY_PASTE_START ||
+        key_no_mods == IC_KEY_PASTE_END) {
         return true;
     }
 

@@ -434,41 +434,59 @@ static ssize_t edit_completion_preview_input_rows(ic_env_t* env, editor_t* eb, s
     ssize_t cpromptw = 0;
     edit_get_prompt_width(env, eb, false, &promptw, &cpromptw);
 
-    rowcol_t rc_dummy;
-    memset(&rc_dummy, 0, sizeof(rc_dummy));
+    const ssize_t layout_width = (eb->inputw > 0 ? eb->inputw : eb->termw);
+    const ssize_t replacement_end = replacement_start + ic_strlen(replacement);
+    rowcol_t start_rc = {0};
+    (void)sbuf_get_rc_at_pos(preview, layout_width, promptw, cpromptw, env->line_wrap_marker_width,
+                             replacement_start, &start_rc);
+    rowcol_t end_rc = {0};
+    (void)sbuf_get_rc_at_pos(preview, layout_width, promptw, cpromptw, env->line_wrap_marker_width,
+                             replacement_end, &end_rc);
+    rowcol_t rc_dummy = {0};
     ssize_t preview_rows =
-        sbuf_get_rc_at_pos(preview, eb->termw, promptw, cpromptw, env->line_wrap_marker_width,
+        sbuf_get_rc_at_pos(preview, layout_width, promptw, cpromptw, env->line_wrap_marker_width,
                            sbuf_len(preview), &rc_dummy);
 
-    ssize_t max_preview_rows =
+    ssize_t max_visible_rows =
         edit_available_terminal_rows(env, eb) - reserved_rows - edit_menu_status_rows(env, eb);
-    if (max_preview_rows < 1) {
-        max_preview_rows = 1;
+    if (max_visible_rows < 1) {
+        max_visible_rows = 1;
     }
-    max_preview_rows = edit_visible_input_row_count(env, eb, max_preview_rows);
-    if (env->completion_preview_lines < (size_t)max_preview_rows) {
-        max_preview_rows = (ssize_t)env->completion_preview_lines;
+    max_visible_rows = edit_visible_input_row_count(env, eb, max_visible_rows);
+
+    ssize_t clip_row = -1;
+    const ssize_t replacement_rows =
+        (end_rc.row >= start_rc.row ? (end_rc.row - start_rc.row + 1) : 1);
+    const size_t max_replacement_rows =
+        (env->completion_preview_lines < (size_t)max_visible_rows ? env->completion_preview_lines
+                                                                  : (size_t)max_visible_rows);
+    if (max_replacement_rows < (size_t)replacement_rows) {
+        clip_row = start_rc.row + (ssize_t)max_replacement_rows - 1;
     }
-    if (preview_rows > max_preview_rows) {
-        // Keep the beginning (and prompt) visible instead of scrolling to the end of a tall
+    const ssize_t effective_rows = (clip_row >= 0 ? clip_row + 1 : preview_rows);
+    if (edit_visible_input_row_count(env, eb, effective_rows) > max_visible_rows) {
+        clip_row = max_visible_rows - 1;
+    }
+    if (clip_row >= 0) {
+        // Keep the start of the preview visible instead of scrolling to the end of a tall
         // replacement. Only the temporary preview is shortened; acceptance applies the full text.
         // Leave room for the dots and cursor so the shortened preview stays on this row.
         const ssize_t marker_columns =
             (env->line_wrap_marker_width > 1 ? env->line_wrap_marker_width : 1);
         ssize_t last_columns =
-            eb->termw - (max_preview_rows == 1 ? promptw : cpromptw) - marker_columns - 3;
+            layout_width - (clip_row == 0 ? promptw : cpromptw) - marker_columns - 3;
         if (last_columns < 0) {
             last_columns = 0;
         }
         ssize_t visible_len =
-            sbuf_get_pos_at_rc(preview, eb->termw, promptw, cpromptw, env->line_wrap_marker_width,
-                               max_preview_rows - 1, last_columns);
+            sbuf_get_pos_at_rc(preview, layout_width, promptw, cpromptw,
+                               env->line_wrap_marker_width, clip_row, last_columns);
         if (visible_len < 0) {
             visible_len = 0;
         }
         rowcol_t visible_rc = {0};
-        (void)sbuf_get_rc_at_pos(preview, eb->termw, promptw, cpromptw, env->line_wrap_marker_width,
-                                 visible_len, &visible_rc);
+        (void)sbuf_get_rc_at_pos(preview, layout_width, promptw, cpromptw,
+                                 env->line_wrap_marker_width, visible_len, &visible_rc);
         if (visible_len > 0 && visible_rc.col > last_columns) {
             // A wide character can straddle the requested column.
             visible_len = sbuf_prev(preview, visible_len, NULL);
@@ -478,7 +496,7 @@ static ssize_t edit_completion_preview_input_rows(ic_env_t* env, editor_t* eb, s
             visible_len--;
         }
         *preview_len = visible_len;
-        preview_rows = max_preview_rows;
+        preview_rows = clip_row + 1;
     }
     sbuf_free(preview);
 

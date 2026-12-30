@@ -40,6 +40,7 @@
 #include "env.h"
 #include "isocline.h"
 #include "stringbuf.h"
+#include "unicode.h"
 
 typedef struct completion_s {
     const char* replacement;
@@ -96,15 +97,17 @@ ic_private void completions_free(completions_t* cms) {
     mem_free(cms->mem, cms);
 }
 
-// Escape bbcode markup and replace C0, DEL, and UTF-8 C1 controls so outside text
-// cannot inject styles or terminal sequences. Menus keep tabs and newlines to show
-// multiline candidates.
+// Menus keep tabs and newlines for multiline candidates.
 static char* escape_bbcode(alloc_t* mem, const char* text, bool replace_all_controls) {
     if (text == NULL) {
         return NULL;
     }
     const ssize_t len = ic_strlen(text);
-    char* escaped = mem_malloc_tp_n(mem, char, 2 * len + 1);
+    // The two bytes of U+061C expand to eight columns.
+    if (len > (ssize_t)(SIZE_MAX / 2) / 4) {
+        return NULL;
+    }
+    char* escaped = mem_malloc_tp_n(mem, char, 4 * len + 1);
     if (escaped == NULL) {
         return NULL;
     }
@@ -113,10 +116,21 @@ static char* escape_bbcode(alloc_t* mem, const char* text, bool replace_all_cont
     for (ssize_t i = 0; i < len; i++) {
         const unsigned char uch = (unsigned char)text[i];
         char ch = (char)uch;
-        if (uch == 0xC2 && i + 1 < len && (unsigned char)text[i + 1] >= 0x80 &&
-            (unsigned char)text[i + 1] <= 0x9F) {
-            ch = ' ';
-            i++;
+        if (uch >= 0x80) {
+            unicode_codepoint_t cp = 0;
+            ssize_t n = 0;
+            if (!unicode_decode_utf8((const uint8_t*)text + i, len - i, &cp, &n) ||
+                !unicode_is_valid_codepoint(cp) || unicode_is_control_codepoint(cp)) {
+                *dest++ = ' ';
+            } else {
+                const ssize_t width = unicode_bidi_glyph(cp, dest);
+                if (width == 0) {
+                    memcpy(dest, text + i, (size_t)n);
+                }
+                dest += (width == 0 ? n : width);
+            }
+            i += n - 1;
+            continue;
         } else if (uch == 0x7F ||
                    (uch < 0x20 && (replace_all_controls || (uch != '\n' && uch != '\t')))) {
             ch = ' ';

@@ -272,12 +272,17 @@ static void edit_release_editor(ic_env_t* env, editor_t* eb) {
     sbuf_free(eb->mouse_status);
     sbuf_free(eb->hint);
     sbuf_free(eb->hint_help);
+    mem_free(env->mem, eb->display_prefix);
+    mem_free(env->mem, eb->display_suffix);
     sbuf_free(eb->history_prefix);
     history_snapshot_free(env->history, &eb->history_snapshot);
     mem_free(env->mem, eb->rendered_hint_snapshot);
     mem_free(env->mem, (void*)eb->prompt_text);
     mem_free(env->mem, eb->prompt_prefix_text);
 }
+
+static code_t edit_read_keys(ic_env_t* env, editor_t* eb, bool initial_requests_submit,
+                             bool recursive);
 
 static char* edit_line(ic_env_t* env, const char* prompt_text, const char* inline_right_text) {
     env->last_readline_disposition = IC_READLINE_DISPOSITION_ERROR;
@@ -418,6 +423,9 @@ static char* edit_line(ic_env_t* env, const char* prompt_text, const char* inlin
 
     // always a history entry for the current input
     history_begin_edit(env->history);
+    if (env->editor_callback != NULL) {
+        (void)env->editor_callback(IC_EDITOR_BEGIN, KEY_NONE, env->editor_arg);
+    }
 
     if (edit_update_status_message(env, &eb)) {
         if (eb.refresh_suppressed) {
@@ -427,597 +435,17 @@ static char* edit_line(ic_env_t* env, const char* prompt_text, const char* inlin
         }
     }
 
-    code_t c = KEY_NONE;  // current key code
-    bool has_pending_key = false;
-    code_t pending_key = KEY_NONE;
-    bool ctrl_c_pressed = false;
-    bool ctrl_d_pressed = false;
-    bool stop_event_received = false;
-    bool idle_timeout_received = false;
-    bool hint_delay_satisfied = false;
-    edit_note_input_activity(env, &eb);
-    eb.refresh_deadline_ms =
-        edit_deadline_after(edit_monotonic_time_ms(), env->prompt_refresh_interval);
-
-edit_loop_entry:
-    if (!initial_requests_submit) {
-        while (true) {
-            eb.main_key_dispatch = false;
-            edit_process_readline_event(env);
-            if (eb.refresh_deferred && !eb.refresh_suppressed &&
-                (eb.request_submit || !tty_input_pending(env->tty))) {
-                edit_flush_deferred_refresh(env, &eb);
-            }
-            if (edit_update_status_message(env, &eb)) {
-                if (eb.refresh_suppressed) {
-                    eb.refresh_pending = true;
-                } else {
-                    edit_refresh(env, &eb);
-                }
-            }
-            edit_flush_notifications(env, &eb);
-
-            if (eb.request_submit) {
-                edit_clear_history_preview(&eb);
-                if (edit_expand_abbreviation_if_needed(env, &eb, false)) {
-                    edit_refresh(env, &eb);
-                }
-                if (!edit_prepare_submission(env, &eb)) {
-                    continue;
-                }
-                c = KEY_ENTER;
-                break;
-            }
-
-            if (has_pending_key) {
-                c = pending_key;
-                has_pending_key = false;
-            } else {
-                term_flush(env->term);
-                // Wheel bursts prevent a synchronous position query once input is queued.
-                // Locate a scrollable editor while idle, then maintain the cache on redraw.
-                if (eb.input_scrollbar.rows > 0 && eb.mouse_reporting_enabled &&
-                    !eb.refresh_suppressed && !eb.last_screen_cursor_known &&
-                    !eb.input_scrollbar_cursor_query_attempted && !tty_input_pending(env->tty)) {
-                    eb.input_scrollbar_cursor_query_attempted = true;
-                    (void)edit_query_screen_cursor_pos(env, &eb);
-                }
-                if (env->idle_timeout > 0 || eb.status_message_refresh_pending ||
-                    edit_prompt_refresh_enabled(env)) {
-                    while (true) {
-                        // A negative wait blocks until input arrives.
-                        long idle_remaining =
-                            (env->idle_timeout > 0 ? edit_milliseconds_until(eb.idle_deadline_ms)
-                                                   : -1);
-                        if (idle_remaining == 0) {
-                            idle_timeout_received = true;
-                            c = KEY_NONE;
-                            break;
-                        }
-
-                        long wait_ms = idle_remaining;
-                        if (eb.status_message_refresh_pending &&
-                            env->status_message_callback != NULL) {
-                            long status_remaining =
-                                edit_milliseconds_until(eb.status_message_deadline_ms);
-                            if (wait_ms < 0 || status_remaining < wait_ms) {
-                                wait_ms = status_remaining;
-                            }
-                        }
-                        bool waiting_for_hint =
-                            (!hint_delay_satisfied && env->hint_delay > 0 && sbuf_len(eb.hint) > 0);
-                        int64_t hint_deadline_ms = eb.last_activity_ms + (int64_t)env->hint_delay;
-                        if (waiting_for_hint) {
-                            long hint_remaining = edit_milliseconds_until(hint_deadline_ms);
-                            if (hint_remaining == 0) {
-                                edit_refresh(env, &eb);
-                                hint_delay_satisfied = true;
-                                continue;
-                            }
-                            if (wait_ms < 0 || hint_remaining < wait_ms) {
-                                wait_ms = hint_remaining;
-                            }
-                        }
-                        if (edit_prompt_refresh_enabled(env)) {
-                            if (edit_run_prompt_refresh(env, &eb)) {
-                                continue;
-                            }
-                            long refresh_remaining =
-                                edit_milliseconds_until(eb.refresh_deadline_ms);
-                            if (wait_ms < 0 || refresh_remaining < wait_ms) {
-                                wait_ms = refresh_remaining;
-                            }
-                        }
-
-                        if (tty_read_timeout(env->tty, wait_ms, &c)) {
-                            if (c != KEY_EVENT_RESIZE && c != KEY_EVENT_READLINE) {
-                                edit_note_input_activity(env, &eb);
-                                hint_delay_satisfied = false;
-                                if (waiting_for_hint) {
-                                    sbuf_clear(eb.hint);
-                                    sbuf_clear(eb.hint_help);
-                                }
-                            }
-                            break;
-                        }
-
-                        if (env->idle_timeout > 0 &&
-                            edit_milliseconds_until(eb.idle_deadline_ms) == 0) {
-                            idle_timeout_received = true;
-                            c = KEY_NONE;
-                            break;
-                        }
-                        if (eb.status_message_refresh_pending &&
-                            env->status_message_callback != NULL &&
-                            edit_milliseconds_until(eb.status_message_deadline_ms) == 0) {
-                            eb.status_message_refresh_pending = false;
-                            env->status_message_debounce_active = true;
-                            if (edit_update_status_message(env, &eb)) {
-                                edit_refresh(env, &eb);
-                            }
-                            env->status_message_debounce_active = false;
-                            continue;
-                        }
-                        if (waiting_for_hint && edit_milliseconds_until(hint_deadline_ms) == 0) {
-                            edit_refresh(env, &eb);
-                            hint_delay_satisfied = true;
-                            continue;
-                        }
-                        if (edit_prompt_refresh_enabled(env) &&
-                            edit_milliseconds_until(eb.refresh_deadline_ms) == 0) {
-                            continue;
-                        }
-
-                        // An asynchronous terminal notification woke the reader.
-                        // Let the normal resize/event path process it without
-                        // treating it as user activity.
-                        c = KEY_NONE;
-                        break;
-                    }
-                } else if (env->hint_delay <= 0 || sbuf_len(eb.hint) == 0) {
-                    c = tty_read(env->tty);
-                } else {
-                    if (!tty_read_timeout(env->tty, env->hint_delay, &c)) {
-                        if (sbuf_len(eb.hint) > 0) {
-                            edit_refresh(env, &eb);
-                        }
-                        c = tty_read(env->tty);
-                    } else if (c != KEY_EVENT_READLINE && c != KEY_EVENT_RESIZE) {
-                        // clear the pending hint if we got input before the delay
-                        // expired
-                        sbuf_clear(eb.hint);
-                        sbuf_clear(eb.hint_help);
-                    }
-                }
-            }
-
-            if (idle_timeout_received) {
-                break;
-            }
-
-            // update terminal in case of a resize (also detect polling changes)
-            bool should_resize = c == KEY_EVENT_RESIZE || tty_term_resize_event(env->tty);
-            // Pasted bytes skip the size poll: SIGWINCH still reports a resize during a paste.
-            if (!should_resize && !eb.refresh_suppressed && term_update_dim(env->term)) {
-                should_resize = true;
-            }
-            if (should_resize) {
-                (void)edit_resize(env, &eb);
-            }
-
-            if (c == KEY_EVENT_RESIZE) {
-                continue;
-            }
-            if (c == KEY_EVENT_READLINE) {
-                env->readline_event_pending = true;
-                continue;
-            }
-
-            if (!eb.refresh_suppressed) {
-                const bool vi_normal = (env->vi_mode_enabled && eb.vi_mode == IC_VI_MODE_NORMAL);
-                const bool burst_key = !vi_normal && edit_key_is_burst_edit(c);
-                if (eb.refresh_deferred && !burst_key) {
-                    // Other keys may read the hint, menus, or screen layout: draw first.
-                    edit_flush_deferred_refresh(env, &eb);
-                }
-                eb.burst_key = burst_key;
-                eb.main_key_dispatch = true;
-            }
-
-            if (eb.refresh_suppressed && c != IC_KEY_PASTE_END && c != KEY_EVENT_STOP &&
-                c != KEY_EVENT_INTERRUPT) {
-                // pasted bytes are data: insert text literally and drop control keys,
-                // bindings, and abbreviations so a paste can never submit the line.
-                unicode_t uchr = 0;
-                if (c == KEY_TAB || (c == KEY_LINEFEED && !env->singleline_only)) {
-                    edit_insert_unicode(env, &eb, c == KEY_TAB ? '\t' : '\n');
-                } else if (code_is_unicode(c, &uchr)) {
-                    edit_insert_unicode(env, &eb, uchr);
-                }
-                continue;
-            }
-
-            ssize_t scrollbar_row = eb.cur_row;
-            if (edit_scrollbar_event(env, &eb, &eb.input_scrollbar, c,
-                                     eb.mouse_reporting_enabled && env->show_scrollbars,
-                                     &eb.input_scrollbar.scroll_offset, &scrollbar_row)) {
-                eb.input_scrollbar.scroll_pending =
-                    (eb.input_scrollbar.scroll_offset != eb.view_first_row);
-                if (scrollbar_row != eb.cur_row) {
-                    rowcol_t scrollbar_rc = {0};
-                    (void)edit_get_rowcol(env, &eb, &scrollbar_rc);
-                    edit_set_pos_at_rowcol(env, &eb, scrollbar_row, scrollbar_rc.col);
-                } else if (eb.input_scrollbar.scroll_pending) {
-                    edit_refresh(env, &eb);
-                }
-                continue;
-            }
-
-            if (edit_maybe_resume_smart_mouse_reporting(env, &eb, c)) {
-                continue;
-            }
-
-            if (edit_handle_input_scroll_wheel(env, &eb, c)) {
-                continue;
-            }
-
-            if (eb.completion_auto_menu_visible && edit_menu_controls_handle_key(env, c)) {
-                edit_refresh_completion_auto_menu(env, &eb, false);
-                continue;
-            }
-
-            if (eb.completion_auto_menu_visible && (c == KEY_LINEFEED || c == WITH_ALT('r'))) {
-                if (c == KEY_LINEFEED) {
-                    eb.completion_menu_maximized = !eb.completion_menu_maximized;
-                } else {
-                    eb.clear_to_end_on_refresh = true;
-                }
-                edit_refresh_completion_auto_menu(env, &eb, false);
-                continue;
-            }
-
-            // Activate before dismissing the passive list or yielding wheel input to the
-            // terminal in smart mouse mode. The displayed candidates remain the source.
-            if (edit_handle_completion_auto_menu_key(env, &eb, c)) {
-                continue;
-            }
-
-            // clear hint only after a potential resize (so resize row calculations
-            // are correct)
-            const bool had_hint = (sbuf_len(eb.hint) > 0);
-            char* pending_hint = (had_hint ? sbuf_strdup(eb.hint) : NULL);
-            const char* hint_source =
-                (had_hint ? completions_get_source(env->completions, 0) : NULL);
-            const bool spell_hint = (hint_source != NULL && strcmp(hint_source, "spell") == 0);
-            sbuf_clear(eb.hint);
-            sbuf_clear(eb.hint_help);
-
-            // Preserve the passive layout for mouse hit testing and resize events. Keyboard
-            // input dismisses the old rendering; editing operations rebuild it for the new buffer.
-            const code_t base_key = KEY_NO_MODS(c);
-            if (eb.completion_auto_menu_visible && c != KEY_NONE && c != KEY_EVENT_RESIZE &&
-                base_key != KEY_EVENT_MOUSE_OTHER && base_key != KEY_EVENT_MOUSE_WHEEL_UP &&
-                base_key != KEY_EVENT_MOUSE_WHEEL_DOWN && base_key != KEY_EVENT_FOCUS_IN &&
-                base_key != KEY_EVENT_FOCUS_OUT) {
-                eb.completion_auto_menu_visible = false;
-                eb.completion_menu_maximized = false;
-                sbuf_clear(eb.extra);
-                completions_clear(env->completions);
-                if (code_is_virt_key(c)) {
-                    edit_refresh(env, &eb);
-                }
-                if (c == KEY_ESC) {
-                    eb.completion_auto_menu_dismissed = true;
-                    mem_free(eb.mem, pending_hint);
-                    if (env->vi_mode_enabled && eb.vi_mode == IC_VI_MODE_INSERT) {
-                        edit_vi_enter_normal(env, &eb);
-                    }
-                    continue;  // preserve input and wait for explicit completion to resume
-                               // suggestions
-                }
-            }
-
-            if (env->vi_mode_enabled && edit_vi_handle_key(env, &eb, c)) {
-                mem_free(eb.mem, pending_hint);
-                continue;
-            }
-
-            bool request_submit = false;
-
-            if (c == KEY_CTRL_O) {
-                c = KEY_ENTER;
-            }
-
-            if (edit_key_resets_last_arg_state(env, c)) {
-                edit_reset_last_arg_state(&eb);
-            }
-
-            // if the user tries to move into a hint with right-cursor or end, either
-            // materialize it or fall back to completion logic
-            if ((c == KEY_RIGHT || c == KEY_END) && had_hint) {
-                bool allow_force_completion = (c == KEY_END) || edit_pos_is_at_row_end(env, &eb);
-                if (allow_force_completion) {
-                    if (pending_hint != NULL && editor_pos_is_at_end(&eb) && !spell_hint) {
-                        // Apply the inline hint directly when already at the end of the input
-                        editor_start_modify(&eb);
-                        ssize_t new_pos = sbuf_insert_at(eb.input, pending_hint, eb.pos);
-                        if (new_pos >= 0) {
-                            eb.pos = new_pos;
-                        }
-                        edit_refresh_hint(env, &eb);
-                        mem_free(eb.mem, pending_hint);
-                        pending_hint = NULL;
-                        continue;
-                    }
-                    edit_generate_completions(env, &eb, true);
-                    c = KEY_NONE;
-                }
-            }
-
-            if ((c < IC_KEY_EVENT_BASE || c >= IC_KEY_UNICODE_MAX) &&
-                key_binding_execute(env, &eb, c)) {
-                mem_free(eb.mem, pending_hint);
-                continue;
-            }
-
-            if (edit_key_is_mouse_toggle_binding(env, c)) {
-                edit_toggle_mouse_reporting(env, &eb);
-                mem_free(eb.mem, pending_hint);
-                continue;
-            }
-
-            bool terminal_selection = false;
-            if (edit_should_auto_suspend_mouse_reporting(env, &eb, c, &terminal_selection)) {
-                edit_set_mouse_auto_suspended(env, &eb, true, terminal_selection);
-                mem_free(eb.mem, pending_hint);
-                continue;
-            }
-
-            if (eb.mouse_reporting_enabled && KEY_NO_MODS(c) == KEY_EVENT_MOUSE_OTHER &&
-                (edit_activate_completion_auto_menu_on_click(env, &eb) ||
-                 edit_handle_mouse_click(env, &eb, pending_hint))) {
-                mem_free(eb.mem, pending_hint);
-                continue;
-            }
-
-            mem_free(eb.mem, pending_hint);
-
-            if (c == KEY_ENTER) {
-                edit_clear_history_preview(&eb);
-                if (!env->singleline_only && editor_pos_is_at_end(&eb) && eb.pos > 0 &&
-                    sbuf_string(eb.input)[eb.pos - 1] == env->multiline_eol &&
-                    edit_pos_is_at_row_end(env, &eb)) {
-                    // At the end of the buffer, start a new row after a line-continuation.
-                    // A continuation on an earlier line is already followed by content, so Enter
-                    // there submits the complete buffer instead of adding another continuation.
-                    edit_multiline_eol(env, &eb);
-                } else if (!env->singleline_only && edit_pos_is_inside_auto_pair(env, &eb)) {
-                    // Enter inside `{}`, `()`, or `[]` opens an indented block instead of
-                    // submitting.
-                    edit_insert_auto_indented_linefeed(env, &eb);
-                } else {
-                    if (edit_expand_abbreviation_if_needed(env, &eb, false)) {
-                        edit_refresh(env, &eb);
-                    }
-                    request_submit = true;
-                }
-            } else if (c == KEY_CTRL_D) {
-                if (eb.pos == 0 && editor_pos_is_at_end(&eb)) {
-                    ctrl_d_pressed = true;
-                    break;  // ctrl+D on empty quits with CTRL+D token
-                }
-                edit_delete_char(env, &eb);  // otherwise it is like delete
-            } else if (c == KEY_CTRL_C || c == KEY_EVENT_STOP || c == KEY_EVENT_INTERRUPT) {
-                edit_clear_history_preview(&eb);
-                if (c == KEY_EVENT_STOP) {
-                    stop_event_received = true;
-                }
-                ctrl_c_pressed = true;
-                break;  // ctrl+C or STOP event quits with CTRL+C token
-            } else if (c == KEY_ESC) {
-                edit_clear_history_preview(&eb);
-                if (eb.pos == 0 && editor_pos_is_at_end(&eb)) {
-                    // Keep the prompt in place when ESC is pressed on an empty buffer.
-                    continue;
-                }
-                edit_delete_all(env, &eb);  // otherwise delete the current input
-            } else if (c == KEY_BELL /* ^G */) {
-                edit_delete_all(env, &eb);
-                break;  // ctrl+G cancels (and returns empty input)
-            }
-
-            // Editing Operations
-            else {
-                switch (c) {
-                        // events
-                    case KEY_EVENT_AUTOTAB:
-                        edit_generate_completions(env, &eb, true);
-                        break;
-                    case IC_KEY_PASTE_START:  // bracketed paste start marker
-                        eb.refresh_suppressed = true;
-                        eb.refresh_pending = false;
-                        eb.paste_known_prefix = 0;
-                        break;
-                    case IC_KEY_PASTE_END:  // bracketed paste end marker
-                        eb.refresh_suppressed = false;
-                        eb.paste_known_prefix = 0;
-                        if (eb.refresh_pending) {
-                            eb.refresh_pending = false;
-                            if (env->completion_auto_menu) {
-                                edit_refresh_hint(env, &eb);
-                            } else {
-                                edit_refresh(env, &eb);
-                            }
-                        }
-                        break;
-
-                    // completion, history, help, undo
-                    case KEY_TAB:
-                    case WITH_ALT('?'):
-                        edit_generate_completions(env, &eb, false);
-                        break;
-                    case KEY_CTRL_R:
-                    case KEY_CTRL_S:
-                        edit_history_search_with_current_line(env, &eb);
-                        break;
-                    case WITH_ALT('p'):
-                    case WITH_ALT('P'):
-                        edit_command_palette(env, &eb);
-                        break;
-                    case KEY_CTRL_P:
-                        edit_history_prev(env, &eb);
-                        break;
-                    case KEY_CTRL_N:
-                    case WITH_SHIFT(KEY_DOWN):
-                        edit_history_next(env, &eb);
-                        break;
-                    case KEY_CTRL_L:
-                        edit_clear_screen(env, &eb);
-                        break;
-                    case KEY_CTRL_Z:
-                    case WITH_CTRL('_'):
-                        edit_undo_restore(env, &eb);
-                        break;
-                    case KEY_CTRL_Y:
-                        edit_redo_restore(env, &eb);
-                        break;
-                    case KEY_F1:
-                        edit_show_help(env, &eb);
-                        break;
-
-                    // navigation
-                    case KEY_LEFT:
-                    case KEY_CTRL_B:
-                        edit_cursor_left(env, &eb);
-                        break;
-                    case KEY_RIGHT:
-                    case KEY_CTRL_F:
-                        if (!env->completion_auto_menu && eb.pos == sbuf_len(eb.input) &&
-                            edit_pos_is_at_row_end(env, &eb)) {
-                            edit_generate_completions(env, &eb, false);
-                        } else {
-                            edit_cursor_right(env, &eb);
-                        }
-                        break;
-                    case KEY_UP:
-                        edit_cursor_row_up(env, &eb);
-                        break;
-                    case WITH_SHIFT(KEY_UP):
-                        edit_history_prev_with_spell(env, &eb);
-                        break;
-                    case KEY_DOWN:
-                        edit_cursor_row_down(env, &eb);
-                        break;
-                    case KEY_HOME:
-                    case KEY_CTRL_A:
-                        edit_cursor_line_start(env, &eb);
-                        break;
-                    case KEY_END:
-                    case KEY_CTRL_E:
-                        edit_cursor_line_end(env, &eb);
-                        break;
-                    case KEY_CTRL_LEFT:
-                    case WITH_SHIFT(KEY_LEFT):
-                    case WITH_ALT('b'):
-                        edit_cursor_prev_word(env, &eb);
-                        break;
-                    case KEY_CTRL_RIGHT:
-                    case WITH_SHIFT(KEY_RIGHT):
-                    case WITH_ALT('f'):
-                        if (!env->completion_auto_menu && eb.pos == sbuf_len(eb.input) &&
-                            edit_pos_is_at_row_end(env, &eb)) {
-                            edit_generate_completions(env, &eb, false);
-                        } else {
-                            edit_cursor_next_word(env, &eb);
-                        }
-                        break;
-                    case KEY_CTRL_HOME:
-                    case WITH_SHIFT(KEY_HOME):
-                    case KEY_PAGEUP:
-                    case WITH_ALT('<'):
-                        edit_cursor_to_start(env, &eb);
-                        break;
-                    case KEY_CTRL_END:
-                    case WITH_SHIFT(KEY_END):
-                    case KEY_PAGEDOWN:
-                    case WITH_ALT('>'):
-                        edit_cursor_to_end(env, &eb);
-                        break;
-                    case WITH_ALT('m'):
-                        edit_cursor_match_brace(env, &eb);
-                        break;
-
-                    // deletion
-                    case KEY_BACKSP:
-                        edit_backspace(env, &eb);
-                        break;
-                    case KEY_DEL:
-                        edit_delete_char(env, &eb);
-                        break;
-                    case WITH_ALT('d'):
-                        edit_delete_to_end_of_word(env, &eb);
-                        break;
-                    case KEY_CTRL_W:
-                        edit_delete_to_start_of_ws_word(env, &eb);
-                        break;
-                    case WITH_ALT(KEY_DEL):
-                    case WITH_ALT(KEY_BACKSP):
-                        edit_delete_to_start_of_word(env, &eb);
-                        break;
-                    case KEY_CTRL_U:
-                        edit_delete_to_start_of_line(env, &eb);
-                        break;
-                    case KEY_CTRL_K:
-                        edit_delete_to_end_of_line(env, &eb);
-                        break;
-                    case KEY_CTRL_T:
-                        edit_swap_char(env, &eb);
-                        break;
-                    case WITH_ALT('.'):
-                    case WITH_ALT('_'):
-                        edit_yank_last_arg(env, &eb);
-                        break;
-
-                    // Editing
-                    case KEY_SHIFT_TAB:
-                    case KEY_LINEFEED:  // '\n' (ctrl+J, shift+enter)
-                        if (!env->singleline_only) {
-                            edit_insert_char(env, &eb, '\n');
-                        }
-                        break;
-                    default: {
-                        char chr;
-                        unicode_t uchr;
-                        if (code_is_ascii_char(c, &chr)) {
-                            edit_insert_char(env, &eb, chr);
-                        } else if (code_is_unicode(c, &uchr)) {
-                            edit_insert_unicode(env, &eb, uchr);
-                        }
-                        break;
-                    }
-                }
-            }
-
-            if (request_submit || eb.request_submit) {
-                if (!edit_prepare_submission(env, &eb)) {
-                    continue;
-                }
-                c = KEY_ENTER;
-                break;
-            }
-        }
-    } else {
-        if (!edit_should_submit_current_buffer(env, &eb) && !env->singleline_only) {
-            initial_requests_submit = false;
-            edit_insert_auto_indented_linefeed(env, &eb);
-            goto edit_loop_entry;
-        }
-        (void)edit_expand_abbreviation_if_needed(env, &eb, false);
-        c = KEY_ENTER;
-    }
+    const code_t c = edit_read_keys(env, &eb, initial_requests_submit, false);
+    const bool idle_timeout_received = c == KEY_NONE;
+    const bool ctrl_d_pressed = c == KEY_CTRL_D;
+    const bool stop_event_received = c == KEY_EVENT_STOP;
+    const bool ctrl_c_pressed = stop_event_received || c == KEY_CTRL_C || c == KEY_EVENT_INTERRUPT;
 
     edit_scrollbar_release(env, &eb, &eb.input_scrollbar);
     eb.input_scrollbar_suppressed = true;
+    if (!idle_timeout_received && env->editor_callback != NULL) {
+        (void)env->editor_callback(IC_EDITOR_END, c, env->editor_arg);
+    }
     edit_process_readline_event(env);
     edit_flush_notifications(env, &eb);
 
@@ -1098,4 +526,614 @@ edit_loop_entry:
 
     edit_release_editor(env, &eb);
     return res;
+}
+
+static code_t edit_read_keys(ic_env_t* env, editor_t* eb, bool initial_requests_submit,
+                             bool recursive) {
+    code_t c = KEY_NONE;  // current key code
+    bool has_pending_key = false;
+    bool submit_after_key = false;
+    code_t pending_key = KEY_NONE;
+    bool idle_timeout_received = false;
+    bool hint_delay_satisfied = false;
+    edit_note_input_activity(env, eb);
+    eb->refresh_deadline_ms =
+        edit_deadline_after(edit_monotonic_time_ms(), env->prompt_refresh_interval);
+
+edit_loop_entry:
+    if (!initial_requests_submit) {
+        while (true) {
+            eb->main_key_dispatch = false;
+            // A descriptor handler can accept the line during a pending key read.
+            if (edit_process_readline_event(env) && eb->request_submit) {
+                eb->request_submit = false;
+                submit_after_key = true;
+            }
+            if (eb->refresh_deferred && !eb->refresh_suppressed &&
+                (eb->request_submit || !tty_input_pending(env->tty))) {
+                edit_flush_deferred_refresh(env, eb);
+            }
+            if (edit_update_status_message(env, eb)) {
+                if (eb->refresh_suppressed) {
+                    eb->refresh_pending = true;
+                } else {
+                    edit_refresh(env, eb);
+                }
+            }
+            edit_flush_notifications(env, eb);
+
+            if (eb->request_interrupt) {
+                eb->request_interrupt = false;
+                return KEY_EVENT_INTERRUPT;
+            }
+            if (eb->request_submit) {
+                edit_clear_history_preview(eb);
+                if (edit_expand_abbreviation_if_needed(env, eb, false)) {
+                    edit_refresh(env, eb);
+                }
+                if (!recursive && !edit_prepare_submission(env, eb)) {
+                    continue;
+                }
+                c = KEY_ENTER;
+                break;
+            }
+
+            if (has_pending_key) {
+                c = pending_key;
+                has_pending_key = false;
+            } else {
+                term_flush(env->term);
+                // Wheel bursts prevent a synchronous position query once input is queued.
+                // Locate a scrollable editor while idle, then maintain the cache on redraw.
+                if (eb->input_scrollbar.rows > 0 && eb->mouse_reporting_enabled &&
+                    !eb->refresh_suppressed && !eb->last_screen_cursor_known &&
+                    !eb->input_scrollbar_cursor_query_attempted && !tty_input_pending(env->tty)) {
+                    eb->input_scrollbar_cursor_query_attempted = true;
+                    (void)edit_query_screen_cursor_pos(env, eb);
+                }
+                if (env->idle_timeout > 0 || eb->status_message_refresh_pending ||
+                    edit_prompt_refresh_enabled(env)) {
+                    while (true) {
+                        // A negative wait blocks until input arrives.
+                        long idle_remaining =
+                            (env->idle_timeout > 0 ? edit_milliseconds_until(eb->idle_deadline_ms)
+                                                   : -1);
+                        if (idle_remaining == 0) {
+                            idle_timeout_received = true;
+                            c = KEY_NONE;
+                            break;
+                        }
+
+                        long wait_ms = idle_remaining;
+                        if (eb->status_message_refresh_pending &&
+                            env->status_message_callback != NULL) {
+                            long status_remaining =
+                                edit_milliseconds_until(eb->status_message_deadline_ms);
+                            if (wait_ms < 0 || status_remaining < wait_ms) {
+                                wait_ms = status_remaining;
+                            }
+                        }
+                        bool waiting_for_hint = (!hint_delay_satisfied && env->hint_delay > 0 &&
+                                                 sbuf_len(eb->hint) > 0);
+                        int64_t hint_deadline_ms = eb->last_activity_ms + (int64_t)env->hint_delay;
+                        if (waiting_for_hint) {
+                            long hint_remaining = edit_milliseconds_until(hint_deadline_ms);
+                            if (hint_remaining == 0) {
+                                edit_refresh(env, eb);
+                                hint_delay_satisfied = true;
+                                continue;
+                            }
+                            if (wait_ms < 0 || hint_remaining < wait_ms) {
+                                wait_ms = hint_remaining;
+                            }
+                        }
+                        if (edit_prompt_refresh_enabled(env)) {
+                            if (edit_run_prompt_refresh(env, eb)) {
+                                continue;
+                            }
+                            long refresh_remaining =
+                                edit_milliseconds_until(eb->refresh_deadline_ms);
+                            if (wait_ms < 0 || refresh_remaining < wait_ms) {
+                                wait_ms = refresh_remaining;
+                            }
+                        }
+
+                        if (tty_read_timeout(env->tty, wait_ms, &c)) {
+                            if (c != KEY_EVENT_RESIZE && c != KEY_EVENT_READLINE) {
+                                edit_note_input_activity(env, eb);
+                                hint_delay_satisfied = false;
+                                if (waiting_for_hint) {
+                                    sbuf_clear(eb->hint);
+                                    sbuf_clear(eb->hint_help);
+                                }
+                            }
+                            break;
+                        }
+
+                        if (env->idle_timeout > 0 &&
+                            edit_milliseconds_until(eb->idle_deadline_ms) == 0) {
+                            idle_timeout_received = true;
+                            c = KEY_NONE;
+                            break;
+                        }
+                        if (eb->status_message_refresh_pending &&
+                            env->status_message_callback != NULL &&
+                            edit_milliseconds_until(eb->status_message_deadline_ms) == 0) {
+                            eb->status_message_refresh_pending = false;
+                            env->status_message_debounce_active = true;
+                            if (edit_update_status_message(env, eb)) {
+                                edit_refresh(env, eb);
+                            }
+                            env->status_message_debounce_active = false;
+                            continue;
+                        }
+                        if (waiting_for_hint && edit_milliseconds_until(hint_deadline_ms) == 0) {
+                            edit_refresh(env, eb);
+                            hint_delay_satisfied = true;
+                            continue;
+                        }
+                        if (edit_prompt_refresh_enabled(env) &&
+                            edit_milliseconds_until(eb->refresh_deadline_ms) == 0) {
+                            continue;
+                        }
+
+                        // An asynchronous terminal notification woke the reader.
+                        // Let the normal resize/event path process it without
+                        // treating it as user activity.
+                        c = KEY_NONE;
+                        break;
+                    }
+                } else if (env->hint_delay <= 0 || sbuf_len(eb->hint) == 0) {
+                    c = tty_read(env->tty);
+                } else {
+                    if (!tty_read_timeout(env->tty, env->hint_delay, &c)) {
+                        if (sbuf_len(eb->hint) > 0) {
+                            edit_refresh(env, eb);
+                        }
+                        c = tty_read(env->tty);
+                    } else if (c != KEY_EVENT_READLINE && c != KEY_EVENT_RESIZE) {
+                        // clear the pending hint if we got input before the delay
+                        // expired
+                        sbuf_clear(eb->hint);
+                        sbuf_clear(eb->hint_help);
+                    }
+                }
+            }
+
+            if (idle_timeout_received) {
+                break;
+            }
+
+            // update terminal in case of a resize (also detect polling changes)
+            bool should_resize = c == KEY_EVENT_RESIZE || tty_term_resize_event(env->tty);
+            // Pasted bytes skip the size poll: SIGWINCH still reports a resize during a paste.
+            if (!should_resize && !eb->refresh_suppressed && term_update_dim(env->term)) {
+                should_resize = true;
+            }
+            if (should_resize) {
+                (void)edit_resize(env, eb);
+            }
+
+            if (c == KEY_EVENT_RESIZE) {
+                continue;
+            }
+            if (c == KEY_EVENT_READLINE) {
+                env->readline_event_pending = true;
+                continue;
+            }
+
+            if (!eb->refresh_suppressed) {
+                const bool vi_normal = (env->vi_mode_enabled && eb->vi_mode == IC_VI_MODE_NORMAL);
+                const bool burst_key = !vi_normal && edit_key_is_burst_edit(c);
+                if (eb->refresh_deferred && !burst_key) {
+                    // Other keys may read the hint, menus, or screen layout: draw first.
+                    edit_flush_deferred_refresh(env, eb);
+                }
+                eb->burst_key = burst_key;
+                eb->main_key_dispatch = true;
+            }
+
+            if (eb->refresh_suppressed && c != IC_KEY_PASTE_END && c != KEY_EVENT_STOP &&
+                c != KEY_EVENT_INTERRUPT) {
+                // Paste never dispatches a key binding or submits the line.
+                unicode_t uchr = 0;
+                if (c == KEY_TAB || (c == KEY_LINEFEED && !env->singleline_only)) {
+                    edit_insert_unicode(env, eb, c == KEY_TAB ? '\t' : '\n');
+                } else if (code_is_unicode(c, &uchr)) {
+                    edit_insert_unicode(env, eb, uchr);
+                } else if (c > 0 && c < KEY_SPACE && c != KEY_ESC && c != KEY_LINEFEED &&
+                           env->editor_callback != NULL &&
+                           env->editor_callback(IC_EDITOR_PASTE_CONTROL, c, env->editor_arg)) {
+                    edit_insert_unicode(env, eb, c);
+                }
+                continue;
+            }
+
+            ssize_t scrollbar_row = eb->cur_row;
+            if (edit_scrollbar_event(env, eb, &eb->input_scrollbar, c,
+                                     eb->mouse_reporting_enabled && env->show_scrollbars,
+                                     &eb->input_scrollbar.scroll_offset, &scrollbar_row)) {
+                eb->input_scrollbar.scroll_pending =
+                    (eb->input_scrollbar.scroll_offset != eb->view_first_row);
+                if (scrollbar_row != eb->cur_row) {
+                    rowcol_t scrollbar_rc = {0};
+                    (void)edit_get_rowcol(env, eb, &scrollbar_rc);
+                    edit_set_pos_at_rowcol(env, eb, scrollbar_row, scrollbar_rc.col);
+                } else if (eb->input_scrollbar.scroll_pending) {
+                    edit_refresh(env, eb);
+                }
+                continue;
+            }
+
+            if (edit_maybe_resume_smart_mouse_reporting(env, eb, c)) {
+                continue;
+            }
+
+            if (edit_handle_input_scroll_wheel(env, eb, c)) {
+                continue;
+            }
+
+            if (eb->completion_auto_menu_visible && edit_menu_controls_handle_key(env, c)) {
+                edit_refresh_completion_auto_menu(env, eb, false);
+                continue;
+            }
+
+            if (eb->completion_auto_menu_visible && (c == KEY_LINEFEED || c == WITH_ALT('r'))) {
+                if (c == KEY_LINEFEED) {
+                    eb->completion_menu_maximized = !eb->completion_menu_maximized;
+                } else {
+                    eb->clear_to_end_on_refresh = true;
+                }
+                edit_refresh_completion_auto_menu(env, eb, false);
+                continue;
+            }
+
+            // Activate before dismissing the passive list or yielding wheel input to the
+            // terminal in smart mouse mode. The displayed candidates remain the source.
+            if (edit_handle_completion_auto_menu_key(env, eb, c)) {
+                continue;
+            }
+
+            // clear hint only after a potential resize (so resize row calculations
+            // are correct)
+            const bool had_hint = (sbuf_len(eb->hint) > 0);
+            char* pending_hint = (had_hint ? sbuf_strdup(eb->hint) : NULL);
+            const char* hint_source =
+                (had_hint ? completions_get_source(env->completions, 0) : NULL);
+            const bool spell_hint = (hint_source != NULL && strcmp(hint_source, "spell") == 0);
+            sbuf_clear(eb->hint);
+            sbuf_clear(eb->hint_help);
+
+            // Preserve the passive layout for mouse hit testing and resize events. Keyboard
+            // input dismisses the old rendering; editing operations rebuild it for the new buffer.
+            const code_t base_key = KEY_NO_MODS(c);
+            if (eb->completion_auto_menu_visible && c != KEY_NONE && c != KEY_EVENT_RESIZE &&
+                base_key != KEY_EVENT_MOUSE_OTHER && base_key != KEY_EVENT_MOUSE_WHEEL_UP &&
+                base_key != KEY_EVENT_MOUSE_WHEEL_DOWN && base_key != KEY_EVENT_FOCUS_IN &&
+                base_key != KEY_EVENT_FOCUS_OUT) {
+                eb->completion_auto_menu_visible = false;
+                eb->completion_menu_maximized = false;
+                sbuf_clear(eb->extra);
+                completions_clear(env->completions);
+                if (code_is_virt_key(c)) {
+                    edit_refresh(env, eb);
+                }
+                if (c == KEY_ESC) {
+                    eb->completion_auto_menu_dismissed = true;
+                    mem_free(eb->mem, pending_hint);
+                    if (env->vi_mode_enabled && eb->vi_mode == IC_VI_MODE_INSERT) {
+                        edit_vi_enter_normal(env, eb);
+                    }
+                    continue;  // preserve input and wait for explicit completion to resume
+                               // suggestions
+                }
+            }
+
+            if (submit_after_key) {
+                eb->request_submit = true;
+                submit_after_key = false;
+            }
+            if (env->editor_callback != NULL &&
+                env->editor_callback(IC_EDITOR_KEY, tty_editor_key(env->tty, c), env->editor_arg)) {
+                mem_free(eb->mem, pending_hint);
+                continue;
+            }
+
+            if (env->vi_mode_enabled && edit_vi_handle_key(env, eb, c)) {
+                mem_free(eb->mem, pending_hint);
+                continue;
+            }
+
+            bool request_submit = false;
+
+            if (c == KEY_CTRL_O) {
+                c = KEY_ENTER;
+            }
+
+            if (edit_key_resets_last_arg_state(env, c)) {
+                edit_reset_last_arg_state(eb);
+            }
+
+            // if the user tries to move into a hint with right-cursor or end, either
+            // materialize it or fall back to completion logic
+            if ((c == KEY_RIGHT || c == KEY_END) && had_hint) {
+                bool allow_force_completion = (c == KEY_END) || edit_pos_is_at_row_end(env, eb);
+                if (allow_force_completion) {
+                    if (pending_hint != NULL && editor_pos_is_at_end(eb) && !spell_hint) {
+                        // Apply the inline hint directly when already at the end of the input
+                        editor_start_modify(eb);
+                        ssize_t new_pos = sbuf_insert_at(eb->input, pending_hint, eb->pos);
+                        if (new_pos >= 0) {
+                            eb->pos = new_pos;
+                        }
+                        edit_refresh_hint(env, eb);
+                        mem_free(eb->mem, pending_hint);
+                        pending_hint = NULL;
+                        continue;
+                    }
+                    edit_generate_completions(env, eb, true);
+                    c = KEY_NONE;
+                }
+            }
+
+            if ((c < IC_KEY_EVENT_BASE || c >= IC_KEY_UNICODE_MAX) &&
+                key_binding_execute(env, eb, c)) {
+                mem_free(eb->mem, pending_hint);
+                continue;
+            }
+
+            if (edit_key_is_mouse_toggle_binding(env, c)) {
+                edit_toggle_mouse_reporting(env, eb);
+                mem_free(eb->mem, pending_hint);
+                continue;
+            }
+
+            bool terminal_selection = false;
+            if (edit_should_auto_suspend_mouse_reporting(env, eb, c, &terminal_selection)) {
+                edit_set_mouse_auto_suspended(env, eb, true, terminal_selection);
+                mem_free(eb->mem, pending_hint);
+                continue;
+            }
+
+            if (eb->mouse_reporting_enabled && KEY_NO_MODS(c) == KEY_EVENT_MOUSE_OTHER &&
+                (edit_activate_completion_auto_menu_on_click(env, eb) ||
+                 edit_handle_mouse_click(env, eb, pending_hint))) {
+                mem_free(eb->mem, pending_hint);
+                continue;
+            }
+
+            mem_free(eb->mem, pending_hint);
+
+            if (c == KEY_ENTER) {
+                edit_clear_history_preview(eb);
+                if (!recursive && !env->singleline_only && editor_pos_is_at_end(eb) &&
+                    eb->pos > 0 && sbuf_string(eb->input)[eb->pos - 1] == env->multiline_eol &&
+                    edit_pos_is_at_row_end(env, eb)) {
+                    // At the end of the buffer, start a new row after a line-continuation.
+                    // A continuation on an earlier line is already followed by content, so Enter
+                    // there submits the complete buffer instead of adding another continuation.
+                    edit_multiline_eol(env, eb);
+                } else if (!recursive && !env->singleline_only &&
+                           edit_pos_is_inside_auto_pair(env, eb)) {
+                    // Enter inside `{}`, `()`, or `[]` opens an indented block instead of
+                    // submitting.
+                    edit_insert_auto_indented_linefeed(env, eb);
+                } else {
+                    if (edit_expand_abbreviation_if_needed(env, eb, false)) {
+                        edit_refresh(env, eb);
+                    }
+                    request_submit = true;
+                }
+            } else if (c == KEY_CTRL_D) {
+                if (eb->pos == 0 && editor_pos_is_at_end(eb)) {
+                    break;  // ctrl+D on empty quits with CTRL+D token
+                }
+                edit_delete_char(env, eb);  // otherwise it is like delete
+            } else if (c == KEY_CTRL_C || c == KEY_EVENT_STOP || c == KEY_EVENT_INTERRUPT) {
+                edit_clear_history_preview(eb);
+                break;  // ctrl+C or STOP event quits with CTRL+C token
+            } else if (c == KEY_ESC) {
+                edit_clear_history_preview(eb);
+                if (eb->pos == 0 && editor_pos_is_at_end(eb)) {
+                    // Keep the prompt in place when ESC is pressed on an empty buffer.
+                    continue;
+                }
+                edit_delete_all(env, eb);  // otherwise delete the current input
+            } else if (c == KEY_BELL /* ^G */) {
+                if (!recursive) {
+                    edit_delete_all(env, eb);
+                }
+                break;
+            }
+
+            // Editing Operations
+            else {
+                switch (c) {
+                        // events
+                    case KEY_EVENT_AUTOTAB:
+                        edit_generate_completions(env, eb, true);
+                        break;
+                    case IC_KEY_PASTE_START:  // bracketed paste start marker
+                        eb->refresh_suppressed = true;
+                        eb->refresh_pending = false;
+                        eb->paste_known_prefix = 0;
+                        break;
+                    case IC_KEY_PASTE_END:  // bracketed paste end marker
+                        eb->refresh_suppressed = false;
+                        eb->paste_known_prefix = 0;
+                        if (eb->refresh_pending) {
+                            eb->refresh_pending = false;
+                            if (env->completion_auto_menu) {
+                                edit_refresh_hint(env, eb);
+                            } else {
+                                edit_refresh(env, eb);
+                            }
+                        }
+                        break;
+
+                    // completion, history, help, undo
+                    case KEY_TAB:
+                    case WITH_ALT('?'):
+                        edit_generate_completions(env, eb, false);
+                        break;
+                    case KEY_CTRL_R:
+                    case KEY_CTRL_S:
+                        edit_history_search_with_current_line(env, eb);
+                        break;
+                    case WITH_ALT('p'):
+                    case WITH_ALT('P'):
+                        edit_command_palette(env, eb);
+                        break;
+                    case KEY_CTRL_P:
+                        edit_history_prev(env, eb);
+                        break;
+                    case KEY_CTRL_N:
+                    case WITH_SHIFT(KEY_DOWN):
+                        edit_history_next(env, eb);
+                        break;
+                    case KEY_CTRL_L:
+                        edit_clear_screen(env, eb);
+                        break;
+                    case KEY_CTRL_Z:
+                    case WITH_CTRL('_'):
+                        edit_undo_restore(env, eb);
+                        break;
+                    case KEY_CTRL_Y:
+                        edit_redo_restore(env, eb);
+                        break;
+                    case KEY_F1:
+                        edit_show_help(env, eb);
+                        break;
+
+                    // navigation
+                    case KEY_LEFT:
+                    case KEY_CTRL_B:
+                        edit_cursor_left(env, eb);
+                        break;
+                    case KEY_RIGHT:
+                    case KEY_CTRL_F:
+                        if (!env->completion_auto_menu && eb->pos == sbuf_len(eb->input) &&
+                            edit_pos_is_at_row_end(env, eb)) {
+                            edit_generate_completions(env, eb, false);
+                        } else {
+                            edit_cursor_right(env, eb);
+                        }
+                        break;
+                    case KEY_UP:
+                        edit_cursor_row_up(env, eb);
+                        break;
+                    case WITH_SHIFT(KEY_UP):
+                        edit_history_prev_with_spell(env, eb);
+                        break;
+                    case KEY_DOWN:
+                        edit_cursor_row_down(env, eb);
+                        break;
+                    case KEY_HOME:
+                    case KEY_CTRL_A:
+                        edit_cursor_line_start(env, eb);
+                        break;
+                    case KEY_END:
+                    case KEY_CTRL_E:
+                        edit_cursor_line_end(env, eb);
+                        break;
+                    case KEY_CTRL_LEFT:
+                    case WITH_SHIFT(KEY_LEFT):
+                    case WITH_ALT('b'):
+                        edit_cursor_prev_word(env, eb);
+                        break;
+                    case KEY_CTRL_RIGHT:
+                    case WITH_SHIFT(KEY_RIGHT):
+                    case WITH_ALT('f'):
+                        if (!env->completion_auto_menu && eb->pos == sbuf_len(eb->input) &&
+                            edit_pos_is_at_row_end(env, eb)) {
+                            edit_generate_completions(env, eb, false);
+                        } else {
+                            edit_cursor_next_word(env, eb);
+                        }
+                        break;
+                    case KEY_CTRL_HOME:
+                    case WITH_SHIFT(KEY_HOME):
+                    case KEY_PAGEUP:
+                    case WITH_ALT('<'):
+                        edit_cursor_to_start(env, eb);
+                        break;
+                    case KEY_CTRL_END:
+                    case WITH_SHIFT(KEY_END):
+                    case KEY_PAGEDOWN:
+                    case WITH_ALT('>'):
+                        edit_cursor_to_end(env, eb);
+                        break;
+                    case WITH_ALT('m'):
+                        edit_cursor_match_brace(env, eb);
+                        break;
+
+                    // deletion
+                    case KEY_BACKSP:
+                        edit_backspace(env, eb);
+                        break;
+                    case KEY_DEL:
+                        edit_delete_char(env, eb);
+                        break;
+                    case WITH_ALT('d'):
+                        edit_delete_to_end_of_word(env, eb);
+                        break;
+                    case KEY_CTRL_W:
+                        edit_delete_to_start_of_ws_word(env, eb);
+                        break;
+                    case WITH_ALT(KEY_DEL):
+                    case WITH_ALT(KEY_BACKSP):
+                        edit_delete_to_start_of_word(env, eb);
+                        break;
+                    case KEY_CTRL_U:
+                        edit_delete_to_start_of_line(env, eb);
+                        break;
+                    case KEY_CTRL_K:
+                        edit_delete_to_end_of_line(env, eb);
+                        break;
+                    case KEY_CTRL_T:
+                        edit_swap_char(env, eb);
+                        break;
+                    case WITH_ALT('.'):
+                    case WITH_ALT('_'):
+                        edit_yank_last_arg(env, eb);
+                        break;
+
+                    // Editing
+                    case KEY_SHIFT_TAB:
+                    case KEY_LINEFEED:  // '\n' (ctrl+J, shift+enter)
+                        if (!env->singleline_only) {
+                            edit_insert_char(env, eb, '\n');
+                        }
+                        break;
+                    default: {
+                        char chr;
+                        unicode_t uchr;
+                        if (code_is_ascii_char(c, &chr)) {
+                            edit_insert_char(env, eb, chr);
+                        } else if (code_is_unicode(c, &uchr)) {
+                            edit_insert_unicode(env, eb, uchr);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (request_submit || eb->request_submit) {
+                if (!recursive && !edit_prepare_submission(env, eb)) {
+                    continue;
+                }
+                c = KEY_ENTER;
+                break;
+            }
+        }
+    } else {
+        if (!edit_should_submit_current_buffer(env, eb) && !env->singleline_only) {
+            initial_requests_submit = false;
+            edit_insert_auto_indented_linefeed(env, eb);
+            goto edit_loop_entry;
+        }
+        (void)edit_expand_abbreviation_if_needed(env, eb, false);
+        c = KEY_ENTER;
+    }
+    return c;
 }

@@ -69,6 +69,8 @@ ic_private ssize_t sbuf_insert_char_at(stringbuf_t* sbuf, char c, ssize_t pos);
 ic_private ssize_t sbuf_insert_unicode_at(stringbuf_t* sbuf, unicode_t u, ssize_t pos);
 ic_private ssize_t sbuf_append_n(stringbuf_t* sbuf, const char* s, ssize_t n);
 ic_private bool sbuf_append_bytes(stringbuf_t* sbuf, const uint8_t* data, size_t length);
+ic_private bool sbuf_insert_bytes(stringbuf_t* sbuf, const uint8_t* data, size_t length,
+                                  ssize_t pos);
 ic_private ssize_t sbuf_append(stringbuf_t* sbuf, const char* s);
 ic_private ssize_t sbuf_append_char(stringbuf_t* sbuf, char c);
 
@@ -140,13 +142,13 @@ ic_private ssize_t str_column_width_n(const char* s, ssize_t len);
 ic_private ssize_t str_prev_ofs(const char* s, ssize_t pos, ssize_t* cwidth);
 // Show the control characters of `sbuf` as visible glyphs: a C0 control (except a
 // newline) or DEL as "^[" (2 columns), and a C1 control or a stray byte 0x80..0x9F
-// as "<9b>" (4 columns).
+// as "<9b>" (4 columns). Show direction controls as "<U+2066>" (8 columns).
 ic_private void sbuf_set_caret_controls(stringbuf_t* sbuf, bool enable);
 // At `s` inside such a buffer, return the byte length of a control character and
 // set `width` to its glyph width. Return 0 for other text.
 ic_private ssize_t str_caret_unit(const char* s, ssize_t* width);
 // Write the glyph for the control character at `s` to `out` and return its length.
-ic_private ssize_t str_caret_glyph(const char* s, char out[5]);
+ic_private ssize_t str_caret_glyph(const char* s, char out[8]);
 ic_private ssize_t str_next_ofs(const char* s, ssize_t len, ssize_t pos, ssize_t* cwidth);
 ic_private ssize_t str_skip_until_fit(const char* s,
                                       ssize_t max_width);  // tail that fits

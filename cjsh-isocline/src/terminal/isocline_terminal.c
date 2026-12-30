@@ -232,6 +232,21 @@ ic_public bool ic_push_raw_input(const uint8_t* data, size_t length) {
     return tty_replay_typeahead(env->tty, data, length);
 }
 
+ic_public bool ic_prepend_raw_input(const uint8_t* data, size_t length) {
+    const ic_env_t* env = ic_get_env();
+    return length == 0 || (env != NULL && tty_prepend_input(env->tty, data, length));
+}
+
+ic_public size_t ic_prepended_input_count(void) {
+    const ic_env_t* env = ic_get_env_if_initialized();
+    return env == NULL ? 0 : tty_prepended_count(env->tty);
+}
+
+ic_public const char* ic_key_bytes(size_t* length) {
+    const ic_env_t* env = ic_get_env();
+    return length == NULL ? NULL : tty_key_bytes(env == NULL ? NULL : env->tty, length);
+}
+
 ic_public bool ic_read_next_key_timeout(long timeout_ms, ic_keycode_t* out_key) {
     *out_key = IC_KEY_NONE;
     ic_env_t* env = ic_get_env();
@@ -239,6 +254,22 @@ ic_public bool ic_read_next_key_timeout(long timeout_ms, ic_keycode_t* out_key) 
         return false;
     }
     return tty_read_timeout(env->tty, timeout_ms, out_key);
+}
+
+ic_public bool ic_read_continuation_byte(long timeout_ms, uint8_t* out_byte) {
+    const ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->tty == NULL || out_byte == NULL) {
+        return false;
+    }
+    const bool suspended = env->readline_terminal_suspended;
+    if (suspended && !ic_resume_readline_terminal()) {
+        return false;
+    }
+    const bool read = tty_readc_noblock(env->tty, out_byte, timeout_ms);
+    if (suspended) {
+        (void)ic_suspend_readline_terminal();
+    }
+    return read;
 }
 
 ic_public void ic_term_done(void) {

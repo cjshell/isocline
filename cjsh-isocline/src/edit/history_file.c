@@ -38,11 +38,30 @@ static bool history_set_filename(history_t* h, const char* fname) {
     char* resolved = realpath(fname, NULL);
     h->fname = mem_strdup(h->mem, resolved == NULL ? fname : resolved);
     free(resolved);
-    return h->fname != NULL;
+    if (h->fname == NULL) {
+        return false;
+    }
+    const char* slash = strrchr(h->fname, '/');
+    h->file_parent =
+        (slash == NULL ? mem_strdup(h->mem, ".")
+                       : mem_strndup(h->mem, h->fname, slash == h->fname ? 1 : slash - h->fname));
+    // The file may not exist yet. On macOS, /tmp itself is a link.
+    if (h->file_parent == NULL || stat(h->file_parent, &h->parent_status) != 0 ||
+        !S_ISDIR(h->parent_status.st_mode)) {
+        mem_free(h->mem, h->fname);
+        h->fname = NULL;
+        return false;
+    }
+    return true;
 }
 
 ic_private void history_load_from(history_t* h, const char* fname, long max_entries) {
     history_load_file(h, fname, max_entries, false);
+}
+
+static const char* history_basename(const char* path) {
+    const char* slash = strrchr(path, '/');
+    return slash == NULL ? path : slash + 1;
 }
 
 ic_private void history_load_file(history_t* h, const char* fname, long max_entries, bool shared) {
@@ -54,10 +73,23 @@ ic_private void history_load_file(history_t* h, const char* fname, long max_entr
     h->persistence_failed = false;  // An earlier failure does not disable the new storage.
     // The caller can pass the path from ic_history_get_filename().
     const char* previous = h->fname;
+    const struct stat previous_parent = h->parent_status;
     h->fname = NULL;
+    mem_free(h->mem, h->file_parent);
+    h->file_parent = NULL;
 
     if (fname != NULL) {
         (void)history_set_filename(h, fname);
+    }
+    // The first write can make realpath resolve a previously relative name.
+    if (h->session_lines != NULL &&
+        (max_entries == 0 || previous == NULL || h->fname == NULL ||
+         previous_parent.st_dev != h->parent_status.st_dev ||
+         previous_parent.st_ino != h->parent_status.st_ino ||
+         strcmp(history_basename(previous), history_basename(h->fname)) != 0)) {
+        session_lines_free(h, h->session_lines);
+        h->session_lines = NULL;
+        h->view_revision++;
     }
     mem_free(h->mem, previous);
 
@@ -587,7 +619,7 @@ static bool history_read_file_to_buffer(history_store_t* store, const char* fnam
     *buf_out = NULL;
     *len_out = 0;
     // Open without blocking and check the opened file so a FIFO cannot hang the reader.
-    const int fd = open(fname, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    const int fd = open(fname, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         if (errno == ENOENT) {
             return true;
@@ -895,6 +927,10 @@ static void history_persistence_error(history_t* h) {
 // need no lock: opening the data file sees either complete committed snapshot.
 static int history_lock(history_t* h) {
     if (history_is_disabled(h) || h->fname == NULL) {
+        return -1;
+    }
+    if (!history_parent_matches(h)) {
+        history_persistence_error(h);
         return -1;
     }
     const size_t len = strlen(h->fname) + 6;

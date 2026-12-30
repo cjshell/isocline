@@ -73,7 +73,7 @@ typedef struct history_snapshot_s {
     bool disabled;
     bool had_pending;
     bool allow_duplicates;
-    size_t directory_revision;
+    size_t view_revision;
     ssize_t max_entries;
     history_store_t* store;
     history_entry_t* entries;
@@ -111,6 +111,8 @@ ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count);
 ic_private bool history_remove_from_file(alloc_t* mem, const char* fname, ssize_t n, ssize_t count);
 
 ic_private bool history_push(history_t* h, const char* entry);
+ic_private bool history_set_view(history_t* h, const char* const* entries, const char* cwd);
+ic_private bool history_push_session(history_t* h, const char* entry, const char* cwd);
 ic_private bool history_push_with_metadata(history_t* h, const char* entry,
                                            const ic_history_metadata_t* metadata,
                                            size_t metadata_count);

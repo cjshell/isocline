@@ -250,6 +250,7 @@ typedef uint32_t ic_keycode_t;
 #define IC_KEY_EVENT_READLINE (IC_KEY_EVENT_BASE + 12)
 #define IC_KEY_EVENT_INTERRUPT (IC_KEY_EVENT_BASE + 13)
 #define IC_KEY_EVENT_COMPLETION_READY (IC_KEY_EVENT_BASE + 14)
+#define IC_KEY_EVENT_DEVICE_STATUS (IC_KEY_EVENT_BASE + 15)
 
 // Convenience macros (mirroring legacy names)
 #define IC_KEY_CTRL_UP (IC_KEY_WITH_CTRL(IC_KEY_UP))
@@ -486,6 +487,13 @@ typedef void(ic_readline_event_fun_t)(void* arg);
 /// not write directly to the terminal or recursively call readline.
 void ic_set_readline_event_callback(ic_readline_event_fun_t* callback, void* arg);
 
+/// Enable or disable input notifications between keys. The caller retains ownership of the
+/// descriptor.
+bool ic_monitor_fd(int fd, bool enabled);
+/// Consume a descriptor notification in the readline event callback. Return -1 if none is pending.
+/// If events is non-null, store the poll flags there.
+int ic_take_ready_fd(short* events);
+
 /// Copy text for display above the active prompt at the next safe editing boundary.
 /// Call only on the readline thread, including from completion/render callbacks.
 /// Text is not interpreted as BBCode; a trailing newline is added if needed.
@@ -509,6 +517,25 @@ typedef bool(ic_unhandled_key_fun_t)(ic_keycode_t key, void* arg);
 /// @param callback The callback function to invoke for runoff keys, or NULL to disable
 /// @param arg User-provided argument that will be passed to the callback
 void ic_set_unhandled_key_handler(ic_unhandled_key_fun_t* callback, void* arg);
+
+/// Observe the editor lifecycle and handle keys before the default bindings.
+/// Return true for IC_EDITOR_KEY to consume the key.
+/// Return true for IC_EDITOR_PASTE_CONTROL to insert the control byte as text.
+/// Return true for IC_EDITOR_WAKE to read one terminal byte before any queued input.
+typedef enum ic_editor_event_e {
+    IC_EDITOR_BEGIN,
+    IC_EDITOR_KEY,
+    IC_EDITOR_KEYMAP,
+    IC_EDITOR_END,
+    IC_EDITOR_PASTE_CONTROL,
+    IC_EDITOR_WAKE
+} ic_editor_event_t;
+typedef bool(ic_editor_fun_t)(ic_editor_event_t event, ic_keycode_t key, void* arg);
+void ic_set_editor_callback(ic_editor_fun_t* callback, void* arg);
+
+/// Return the original bytes of the current key until the next key read.
+/// For example, CSI and SS3 can encode the same arrow key.
+const char* ic_key_bytes(size_t* length);
 
 /// Temporarily release the terminal owned by an active readline editor.
 /// Use this before launching an external interactive program from a runoff callback.
@@ -672,9 +699,19 @@ bool ic_push_key_sequence(const ic_keycode_t* keys, size_t count);
 /// On `false`, no bytes are queued.
 bool ic_push_raw_input(const uint8_t* data, size_t length);
 
+/// Insert a byte sequence before queued raw input. Preserve the order of its bytes.
+/// Return false if the terminal or memory is unavailable.
+bool ic_prepend_raw_input(const uint8_t* data, size_t length);
+
+/// Count unread bytes from ic_prepend_raw_input(). Exclude terminal typeahead.
+size_t ic_prepended_input_count(void);
+
 /// Read the next decoded key event from the terminal within `timeout_ms` milliseconds.
 /// Return `true` and store the key in `out_key` when a key arrives before timeout.
 bool ic_read_next_key_timeout(long timeout_ms, ic_keycode_t* out_key);
+
+/// Read one byte of an incomplete key. Leave editor notifications pending.
+bool ic_read_continuation_byte(long timeout_ms, uint8_t* out_byte);
 
 /// Callback that decides if isocline may opportunistically capture currently
 /// queued terminal input for typeahead.
@@ -722,6 +759,9 @@ bool ic_vi_mode_is_enabled(void);
 /// Return the active Vi submode during readline, or IC_VI_MODE_INSERT otherwise.
 ic_vi_mode_t ic_get_vi_mode(void);
 
+/// Change the active Vi keymap without moving the cursor.
+bool ic_set_vi_mode(ic_vi_mode_t mode);
+
 /// Set the current input buffer to the specified string.
 /// This function can only be called while a readline operation is active.
 /// @param buffer The string to set as the current input buffer. If NULL, clears the buffer.
@@ -734,6 +774,21 @@ bool ic_set_buffer(const char* buffer);
 /// @returns A pointer to the current buffer content, or NULL if no readline operation is active.
 ///          The returned string should NOT be freed by the caller.
 const char* ic_get_buffer(void);
+
+/// Add display text before or after the editable buffer. Empty text clears it.
+bool ic_set_display_text(bool before, const char* text);
+
+/// Return the display text for this line, or NULL if the editor has none.
+const char* ic_get_display_text(bool before);
+
+/// Return the input height from the last redraw, including wrapped lines.
+size_t ic_input_rows(void);
+
+/// Count unread terminal bytes. Exclude keys from ic_prepend_raw_input().
+size_t ic_pending_input_count(void);
+
+/// Refresh the editor now. Show the optional message until the next redraw.
+bool ic_redraw_input(const char* message);
 
 /// Get the current cursor position in the input buffer.
 /// This function can only be called while a readline operation is active.
@@ -749,6 +804,13 @@ bool ic_get_cursor_pos(size_t* out_pos);
 bool ic_set_cursor_pos(size_t pos);
 
 bool ic_request_submit(void);
+
+/// Interrupt the current edit after the callback returns.
+bool ic_request_interrupt(void);
+
+/// Read keys into the active buffer until the user submits or cancels the edit.
+/// This call preserves the outer editor and its history entry.
+ic_readline_disposition_t ic_recursive_edit(void);
 
 /// Preserve the current prompt and input as terminal output, then continue the
 /// active readline operation on a fresh copy of the same prompt.
@@ -890,6 +952,13 @@ typedef struct ic_history_metadata_s {
 /// either key is only recorded when provided; a value of `0` requests isocline's generated value.
 void ic_history_add_with_metadata(const char* entry, const ic_history_metadata_t* metadata,
                                   size_t metadata_count);
+
+/// Keep the command in this editor session without writing it to the history file.
+bool ic_history_add_session(const char* entry, const char* cwd);
+
+/// Show a temporary list of commands from oldest to newest. End the list with NULL.
+/// Pass NULL for entries to restore the editor history. This function leaves the file unchanged.
+bool ic_history_set_view(const char* const* entries, const char* cwd);
 
 /// Add an entry to the history
 void ic_history_add(const char* entry);
@@ -1161,19 +1230,19 @@ bool ic_enable_history_auto_add(bool enable);
 /// Returns the previous setting.
 bool ic_enable_history_duplicates(bool enable);
 
-/// Configure whether the fuzzy history search menu matches case-sensitively (default: enabled).
+/// Configure whether the fuzzy history search menu matches case-sensitively (default: disabled).
 /// Returns the previous setting.
 bool ic_enable_history_fuzzy_case_sensitive(bool enable);
 
 /// Report whether the fuzzy history search menu currently matches case-sensitively.
 bool ic_history_fuzzy_search_is_case_sensitive(void);
 
-/// Expand the selected history command if it exceeds one row (default: false).
+/// Show the selected history command preview (default: enabled, 1 row).
 /// Return the previous setting.
 bool ic_enable_history_preview(bool enable);
 bool ic_history_preview_is_enabled(void);
 
-/// Set the preview limit in terminal rows. Use 0 to disable the preview.
+/// Set the preview limit in terminal rows (default: 1). Use 0 to disable the preview.
 /// Use SIZE_MAX to let the available terminal space set the limit.
 /// Return the previous limit.
 size_t ic_set_history_preview_lines(size_t lines);
@@ -1265,13 +1334,13 @@ bool ic_enable_auto_tab(bool enable);
 /// Return the current setting without changing it.
 bool ic_auto_tab_is_enabled(void);
 
-/// Show the selected completion in the input buffer when enabled (default: false).
+/// Show the selected completion in the input buffer (default: enabled, 1 row).
 /// Return the previous setting.
 bool ic_enable_completion_preview(bool enable);
 /// Return the current setting without changing it.
 bool ic_completion_preview_is_enabled(void);
 
-/// Set the preview limit in terminal rows. Use 0 to disable the preview.
+/// Set the preview limit in terminal rows (default: 1). Use 0 to disable the preview.
 /// Use SIZE_MAX to let the available terminal space set the limit.
 /// Return the previous limit.
 size_t ic_set_completion_preview_lines(size_t lines);
@@ -1316,8 +1385,8 @@ typedef enum ic_menu_highlight_mode_e {
     IC_MENU_HIGHLIGHT_REVERSE = 3,
 } ic_menu_highlight_mode_t;
 
-/// Configure syntax highlighting for completion and history menu items.
-/// `none` preserves the legacy unhighlighted menu, `single` highlights only
+/// Configure syntax highlighting for completion and history menu items (default: single).
+/// `none` keeps menu items unhighlighted, `single` highlights only
 /// the selected item, `all` highlights every rendered item, and `reverse`
 /// highlights every rendered item except the selected item.
 /// Returns the previous mode.
@@ -1417,8 +1486,8 @@ bool ic_line_numbers_are_enabled(void);
 bool ic_line_numbers_are_relative(void);
 
 /// Allow line numbers to remain visible even when a continuation prompt marker is configured.
-/// When disabled (default), setting a continuation prompt hides multiline line numbers.
-/// Returns the previous state.
+/// When enabled (default), multiline line numbers stay visible even when a continuation prompt
+/// is set. Returns the previous state.
 bool ic_enable_line_numbers_with_continuation_prompt(bool enable);
 
 /// Returns whether line numbers stay visible when a continuation prompt is set.
@@ -1446,7 +1515,7 @@ bool ic_enable_current_line_number_highlight(bool enable);
 /// Returns whether current line number highlighting is enabled.
 bool ic_current_line_number_highlight_is_enabled(void);
 
-/// Keep input words together when they fit on the next row. The default is off.
+/// Keep input words together when they fit on the next row. The default is on.
 /// Return the previous setting.
 bool ic_enable_word_wrap(bool enable);
 /// Return the current word wrap setting.
@@ -2012,7 +2081,8 @@ void* ic_malloc(size_t sz);
 const char* ic_strdup(const char* s);
 
 /// Escape text for literal display in bbcode markup.
-/// Put a backslash before each `[` and `\`. Replace C0 and DEL bytes with spaces.
+/// Put a backslash before each `[` and `\`.
+/// Replace control bytes and invalid UTF-8 with spaces. Show direction controls as Unicode numbers.
 /// Return a new string to release with ic_free().
 /// Return NULL if text is NULL or memory allocation fails.
 char* ic_escape_bbcode(const char* text);
@@ -2446,6 +2516,8 @@ ic_private ssize_t sbuf_insert_char_at(stringbuf_t* sbuf, char c, ssize_t pos);
 ic_private ssize_t sbuf_insert_unicode_at(stringbuf_t* sbuf, unicode_t u, ssize_t pos);
 ic_private ssize_t sbuf_append_n(stringbuf_t* sbuf, const char* s, ssize_t n);
 ic_private bool sbuf_append_bytes(stringbuf_t* sbuf, const uint8_t* data, size_t length);
+ic_private bool sbuf_insert_bytes(stringbuf_t* sbuf, const uint8_t* data, size_t length,
+                                  ssize_t pos);
 ic_private ssize_t sbuf_append(stringbuf_t* sbuf, const char* s);
 ic_private ssize_t sbuf_append_char(stringbuf_t* sbuf, char c);
 
@@ -2517,13 +2589,13 @@ ic_private ssize_t str_column_width_n(const char* s, ssize_t len);
 ic_private ssize_t str_prev_ofs(const char* s, ssize_t pos, ssize_t* cwidth);
 // Show the control characters of `sbuf` as visible glyphs: a C0 control (except a
 // newline) or DEL as "^[" (2 columns), and a C1 control or a stray byte 0x80..0x9F
-// as "<9b>" (4 columns).
+// as "<9b>" (4 columns). Show direction controls as "<U+2066>" (8 columns).
 ic_private void sbuf_set_caret_controls(stringbuf_t* sbuf, bool enable);
 // At `s` inside such a buffer, return the byte length of a control character and
 // set `width` to its glyph width. Return 0 for other text.
 ic_private ssize_t str_caret_unit(const char* s, ssize_t* width);
 // Write the glyph for the control character at `s` to `out` and return its length.
-ic_private ssize_t str_caret_glyph(const char* s, char out[5]);
+ic_private ssize_t str_caret_glyph(const char* s, char out[8]);
 ic_private ssize_t str_next_ofs(const char* s, ssize_t len, ssize_t pos, ssize_t* cwidth);
 ic_private ssize_t str_skip_until_fit(const char* s,
                                       ssize_t max_width);  // tail that fits
@@ -2696,12 +2768,18 @@ ic_private void tty_free(tty_t* tty);
 ic_private bool tty_is_utf8(const tty_t* tty);
 ic_private bool tty_is_raw_enabled(const tty_t* tty);
 ic_private bool tty_input_pending(const tty_t* tty);
+ic_private size_t tty_pending_bytes(const tty_t* tty);
 ic_private bool tty_lost_terminal(const tty_t* tty);
 ic_private bool tty_start_raw(tty_t* tty);
 ic_private void tty_end_raw(tty_t* tty);
 ic_private code_t tty_read(tty_t* tty);
 ic_private bool tty_read_timeout(tty_t* tty, long timeout_ms, code_t* c);
+ic_private code_t tty_editor_key(const tty_t* tty, code_t key);
 ic_private unsigned long tty_key_serial(const tty_t* tty);
+ic_private bool tty_monitor_fd(tty_t* tty, int fd, bool enabled);
+ic_private int tty_take_ready_fd(tty_t* tty, short* events);
+ic_private void tty_capture_keys(tty_t* tty, bool enable);
+ic_private const char* tty_key_bytes(const tty_t* tty, size_t* length);
 // Return true once after SIGCONT asked for a redraw at the same terminal size.
 ic_private bool tty_take_redraw_request(tty_t* tty);
 ic_private bool tty_capture_pending_raw(tty_t* tty, stringbuf_t* out);
@@ -2712,6 +2790,9 @@ ic_private void tty_adopt_external_modes(tty_t* tty);
 // The queue survives a readline boundary so bytes following Return are available
 // to the next readline cycle.
 ic_private bool tty_replay_typeahead(tty_t* tty, const uint8_t* data, size_t length);
+ic_private bool tty_prepend_input(tty_t* tty, const uint8_t* data, size_t length);
+ic_private void tty_defer_prepended_input(tty_t* tty);
+ic_private size_t tty_prepended_count(const tty_t* tty);
 ic_private bool tty_discard_pushback(tty_t* tty);
 ic_private void tty_clear_typeahead_replay(tty_t* tty);
 ic_private ssize_t tty_typeahead_replay_count(const tty_t* tty);
@@ -5115,7 +5196,7 @@ typedef struct history_snapshot_s {
     bool disabled;
     bool had_pending;
     bool allow_duplicates;
-    size_t directory_revision;
+    size_t view_revision;
     ssize_t max_entries;
     history_store_t* store;
     history_entry_t* entries;
@@ -5153,6 +5234,8 @@ ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count);
 ic_private bool history_remove_from_file(alloc_t* mem, const char* fname, ssize_t n, ssize_t count);
 
 ic_private bool history_push(history_t* h, const char* entry);
+ic_private bool history_set_view(history_t* h, const char* const* entries, const char* cwd);
+ic_private bool history_push_session(history_t* h, const char* entry, const char* cwd);
 ic_private bool history_push_with_metadata(history_t* h, const char* entry,
                                            const ic_history_metadata_t* metadata,
                                            size_t metadata_count);
@@ -5224,6 +5307,8 @@ struct ic_env_s {
     void* highlighter_arg;            // user state for the highlighter.
     ic_unhandled_key_fun_t* unhandled_key_handler;  // callback for unhandled keys
     void* unhandled_key_arg;                        // user state for unhandled key handler
+    ic_editor_fun_t* editor_callback;
+    void* editor_arg;
     ic_readline_event_fun_t* readline_event_callback;
     void* readline_event_arg;
     bool readline_event_pending;                       // deferred while a nested menu is open
@@ -5809,6 +5894,80 @@ ic_public void ic_complete_filename(ic_completion_env_t* cenv, const char* prefi
 #include <string.h>
 #include <sys/types.h>
 
+/* Begin terminal/unicode.h */
+/*
+  unicode.h
+
+  This file is part of isocline
+
+  MIT License
+
+  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2021 Daan Leijen
+  Largely modified for CJ's Shell
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+*/
+
+#ifndef IC_UNICODE_H
+#define IC_UNICODE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef uint32_t unicode_codepoint_t;
+
+// Core UTF-8 encoding/decoding functions
+bool unicode_decode_utf8(const uint8_t* data, ssize_t length, unicode_codepoint_t* codepoint,
+                         ssize_t* bytes_read);
+int unicode_encode_utf8(unicode_codepoint_t codepoint, uint8_t out[4]);
+bool unicode_is_valid_codepoint(unicode_codepoint_t codepoint);
+
+// Character width and properties
+int unicode_codepoint_width(unicode_codepoint_t codepoint);
+bool unicode_is_control_codepoint(unicode_codepoint_t codepoint);
+// Return the display width of a direction control. Write the glyph if out is not NULL.
+ssize_t unicode_bidi_glyph(unicode_codepoint_t codepoint, char* out);
+
+// Display width calculation
+// Calculates the display width of a UTF-8 string with ANSI escape sequences
+// If count_ansi_chars is not NULL, it will be set to the number of ANSI escape characters
+// If count_visible_chars is not NULL, it will be set to the number of visible characters
+size_t unicode_calculate_display_width(const char* str, size_t str_len, size_t* count_ansi_chars,
+                                       size_t* count_visible_chars);
+
+// Calculates the display width of a UTF-8 string without ANSI escape sequences
+size_t unicode_calculate_utf8_width(const char* str, size_t str_len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // IC_UNICODE_H
+/* End terminal/unicode.h */
+
 typedef struct completion_s {
     const char* replacement;
     const char* display;
@@ -5864,15 +6023,17 @@ ic_private void completions_free(completions_t* cms) {
     mem_free(cms->mem, cms);
 }
 
-// Escape bbcode markup and replace C0, DEL, and UTF-8 C1 controls so outside text
-// cannot inject styles or terminal sequences. Menus keep tabs and newlines to show
-// multiline candidates.
+// Menus keep tabs and newlines for multiline candidates.
 static char* escape_bbcode(alloc_t* mem, const char* text, bool replace_all_controls) {
     if (text == NULL) {
         return NULL;
     }
     const ssize_t len = ic_strlen(text);
-    char* escaped = mem_malloc_tp_n(mem, char, 2 * len + 1);
+    // The two bytes of U+061C expand to eight columns.
+    if (len > (ssize_t)(SIZE_MAX / 2) / 4) {
+        return NULL;
+    }
+    char* escaped = mem_malloc_tp_n(mem, char, 4 * len + 1);
     if (escaped == NULL) {
         return NULL;
     }
@@ -5881,10 +6042,21 @@ static char* escape_bbcode(alloc_t* mem, const char* text, bool replace_all_cont
     for (ssize_t i = 0; i < len; i++) {
         const unsigned char uch = (unsigned char)text[i];
         char ch = (char)uch;
-        if (uch == 0xC2 && i + 1 < len && (unsigned char)text[i + 1] >= 0x80 &&
-            (unsigned char)text[i + 1] <= 0x9F) {
-            ch = ' ';
-            i++;
+        if (uch >= 0x80) {
+            unicode_codepoint_t cp = 0;
+            ssize_t n = 0;
+            if (!unicode_decode_utf8((const uint8_t*)text + i, len - i, &cp, &n) ||
+                !unicode_is_valid_codepoint(cp) || unicode_is_control_codepoint(cp)) {
+                *dest++ = ' ';
+            } else {
+                const ssize_t width = unicode_bidi_glyph(cp, dest);
+                if (width == 0) {
+                    memcpy(dest, text + i, (size_t)n);
+                }
+                dest += (width == 0 ? n : width);
+            }
+            i += n - 1;
+            continue;
         } else if (uch == 0x7F ||
                    (uch < 0x20 && (replace_all_controls || (uch != '\n' && uch != '\t')))) {
             ch = ' ';
@@ -6755,78 +6927,6 @@ ic_private bool ic_fuzzy_trim_token(const char** token_start, size_t* token_len)
 #endif  // IC_FUZZY_MATCH_H
 /* End utils/fuzzy_match.h */
 
-/* Begin terminal/unicode.h */
-/*
-  unicode.h
-
-  This file is part of isocline
-
-  MIT License
-
-  Copyright (c) 2026 Caden Finley
-  Copyright (c) 2021 Daan Leijen
-  Largely modified for CJ's Shell
-
-  Permission is hereby granted, free of charge, to any person obtaining a copy
-  of this software and associated documentation files (the "Software"), to deal
-  in the Software without restriction, including without limitation the rights
-  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-  copies of the Software, and to permit persons to whom the Software is
-  furnished to do so, subject to the following conditions:
-
-  The above copyright notice and this permission notice shall be included in all
-  copies or substantial portions of the Software.
-
-  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-  SOFTWARE.
-*/
-
-#ifndef IC_UNICODE_H
-#define IC_UNICODE_H
-
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <sys/types.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-typedef uint32_t unicode_codepoint_t;
-
-// Core UTF-8 encoding/decoding functions
-bool unicode_decode_utf8(const uint8_t* data, ssize_t length, unicode_codepoint_t* codepoint,
-                         ssize_t* bytes_read);
-int unicode_encode_utf8(unicode_codepoint_t codepoint, uint8_t out[4]);
-bool unicode_is_valid_codepoint(unicode_codepoint_t codepoint);
-
-// Character width and properties
-int unicode_codepoint_width(unicode_codepoint_t codepoint);
-bool unicode_is_control_codepoint(unicode_codepoint_t codepoint);
-
-// Display width calculation
-// Calculates the display width of a UTF-8 string with ANSI escape sequences
-// If count_ansi_chars is not NULL, it will be set to the number of ANSI escape characters
-// If count_visible_chars is not NULL, it will be set to the number of visible characters
-size_t unicode_calculate_display_width(const char* str, size_t str_len, size_t* count_ansi_chars,
-                                       size_t* count_visible_chars);
-
-// Calculates the display width of a UTF-8 string without ANSI escape sequences
-size_t unicode_calculate_utf8_width(const char* str, size_t str_len);
-
-#ifdef __cplusplus
-}
-#endif
-
-#endif  // IC_UNICODE_H
-/* End terminal/unicode.h */
-
 #include <unistd.h>  // IWYU pragma: keep
 
 /* Begin edit/editline_viewport.h */
@@ -7151,12 +7251,15 @@ typedef struct edit_highlight_cache_entry_s {
 #define EDIT_HIGHLIGHT_CACHE_MAX (128)
 
 typedef struct editor_s {
-    stringbuf_t* input;                   // current user input
-    stringbuf_t* extra;                   // extra displayed info (for completion menu etc)
-    stringbuf_t* status;                  // transient status message below the prompt
-    stringbuf_t* status_shortcuts;        // shortcuts for the prompt
-    stringbuf_t* mouse_status;            // mouse status for the prompt and menus
-    stringbuf_t* hint;                    // hint displayed as part of the input
+    stringbuf_t* input;             // current user input
+    stringbuf_t* extra;             // extra displayed info (for completion menu etc)
+    stringbuf_t* status;            // transient status message below the prompt
+    stringbuf_t* status_shortcuts;  // shortcuts for the prompt
+    stringbuf_t* mouse_status;      // mouse status for the prompt and menus
+    stringbuf_t* hint;              // hint displayed as part of the input
+    char* display_prefix;
+    char* display_suffix;
+    size_t pending_input;
     stringbuf_t* hint_help;               // help for a hint.
     stringbuf_t* history_prefix;          // cached prefix before history navigation
     history_snapshot_t history_snapshot;  // shared by repeated Up/Down navigation
@@ -7193,6 +7296,7 @@ typedef struct editor_s {
     bool clear_to_end_on_refresh;
     bool history_prefix_active;      // whether prefix-prioritized history is active
     bool request_submit;             // request submission of current line
+    bool request_interrupt;          // cancel the innermost edit
     bool force_linear_line_numbers;  // final render should drop relative numbering styling
     bool status_message_refresh_pending;
     int64_t last_activity_ms;            // last non-resize input, including input handled by menus
@@ -7618,7 +7722,7 @@ static bool edit_run_prompt_refresh(ic_env_t* env, editor_t* eb) {
 // Menus run nested input loops, so they must share the editor's idle deadline instead of
 // blocking indefinitely. A false return tells the menu to cancel and return to the main loop,
 // which then completes the readline with an idle disposition.
-static void edit_process_readline_event(ic_env_t* env);
+static bool edit_process_readline_event(ic_env_t* env);
 
 static bool edit_menu_read_key(ic_env_t* env, editor_t* eb, code_t* code) {
     // A nested menu owns its redraws. The main loop rules for deferral and status stop here.
@@ -8658,7 +8762,7 @@ static void edit_write_row_text(ic_env_t* env, const char* text, ssize_t len, co
         const bool allocated = (shown != NULL && (attrs == NULL || shown_attrs != NULL));
         ssize_t n = 0;
         for (ssize_t i = 0; i < len;) {
-            char glyph[5];
+            char glyph[8];
             const ssize_t glyph_len = str_caret_glyph(text + i, glyph);
             ssize_t step =
                 (glyph_len > 0 ? str_caret_unit(text + i, NULL) : str_next_ofs(text, len, i, NULL));
@@ -9125,9 +9229,31 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     ssize_t promptw, cpromptw;
     edit_get_prompt_width(env, eb, false, &promptw, &cpromptw);
 
+    // The shell and its highlighter must see only editable text.
+    stringbuf_t* decorated = NULL;
+    ssize_t prefix_len = 0;
+    ssize_t suffix_len = 0;
+    if (eb->display_prefix != NULL || eb->display_suffix != NULL) {
+        decorated = sbuf_new(env->mem);
+        if (decorated != NULL) {
+            prefix_len = sbuf_append(decorated, eb->display_prefix);
+            if (sbuf_append(decorated, sbuf_string(eb->input)) !=
+                prefix_len + sbuf_len(eb->input)) {
+                sbuf_free(decorated);
+                decorated = NULL;
+                prefix_len = 0;
+            } else {
+                const ssize_t end = sbuf_len(decorated);
+                suffix_len = sbuf_append(decorated, eb->display_suffix) - end;
+            }
+        }
+    }
+    stringbuf_t* display = decorated != NULL ? decorated : eb->input;
+    const ssize_t display_pos = eb->pos + prefix_len;
     const ssize_t hint_len =
-        sbuf_len(eb->hint) > 0 ? sbuf_insert_at(eb->input, sbuf_string(eb->hint), eb->pos) - eb->pos
-                               : 0;
+        sbuf_len(eb->hint) > 0
+            ? sbuf_insert_at(display, sbuf_string(eb->hint), display_pos) - display_pos
+            : 0;
 
     const bool menu_active = (sbuf_len(eb->extra) > 0);
     ssize_t menu_status_pos = -1;
@@ -9147,8 +9273,8 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     ssize_t indent_target = compute_continuation_indent_target(env, promptw);
     int layout_adjustments = 0;
     ssize_t cursor_row_for_display = 0;
-    ssize_t logical_line_count = count_logical_lines(eb->input);
-    ssize_t cursor_logical_line = logical_line_at_pos(eb->input, eb->pos);
+    ssize_t logical_line_count = count_logical_lines(display);
+    ssize_t cursor_logical_line = logical_line_at_pos(display, display_pos);
     ssize_t cursor_line_for_display = 0;
     const ssize_t visible_termh = edit_available_terminal_rows(env, eb);
     const ssize_t scrollbar_margin =
@@ -9165,8 +9291,8 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
 
     while (true) {
         rc = (rowcol_t){0};
-        rows_input = sbuf_get_rc_at_pos(eb->input, eb->inputw, promptw, cpromptw,
-                                        env->line_wrap_marker_width, eb->pos, &rc);
+        rows_input = sbuf_get_rc_at_pos(display, eb->inputw, promptw, cpromptw,
+                                        env->line_wrap_marker_width, display_pos, &rc);
 
         rows = rows_input + rows_extra;
         cursor_row_for_display = (eb->force_linear_line_numbers ? -1 : rc.row);
@@ -9236,19 +9362,26 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         ssize_t end = -1;
         if (!env->no_highlight && env->highlighter != NULL) {
             if (first_input_row > 0) {
-                begin = sbuf_get_pos_at_rc(eb->input, eb->inputw, promptw, cpromptw,
+                begin = sbuf_get_pos_at_rc(display, eb->inputw, promptw, cpromptw,
                                            env->line_wrap_marker_width, first_input_row, 0);
             }
             if (last_input_row + 1 < rows_input) {
-                end = sbuf_get_pos_at_rc(eb->input, eb->inputw, promptw, cpromptw,
+                end = sbuf_get_pos_at_rc(display, eb->inputw, promptw, cpromptw,
                                          env->line_wrap_marker_width, last_input_row + 1, 0);
             }
         }
         // Layout includes the hint. The shell reads only the editable text.
         if (hint_len > 0) {
-            sbuf_delete_at(eb->input, eb->pos, hint_len);
-            begin = input_offset_without_hint(begin, eb->pos, hint_len);
-            end = input_offset_without_hint(end, eb->pos, hint_len);
+            sbuf_delete_at(display, display_pos, hint_len);
+            begin = input_offset_without_hint(begin, display_pos, hint_len);
+            end = input_offset_without_hint(end, display_pos, hint_len);
+        }
+        if (decorated != NULL) {
+            const ssize_t suffix_pos = prefix_len + sbuf_len(eb->input);
+            begin = input_offset_without_hint(begin, suffix_pos, suffix_len);
+            end = input_offset_without_hint(end, suffix_pos, suffix_len);
+            begin = input_offset_without_hint(begin, 0, prefix_len);
+            end = input_offset_without_hint(end, 0, prefix_len);
         }
         highlight(env->mem, env->bbcode, sbuf_string(eb->input), eb->attrs,
                   (env->no_highlight ? NULL : env->highlighter), env->highlighter_arg, begin, end);
@@ -9257,9 +9390,14 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
                 sbuf_string(eb->input), eb->attrs, eb->pos, ic_env_get_match_braces(env),
                 bbcode_style(env->bbcode, "ic-bracematch"), bbcode_style(env->bbcode, "ic-error"));
         }
+        if (decorated != NULL) {
+            attrbuf_insert_at(eb->attrs, 0, prefix_len, attr_none());
+            attrbuf_insert_at(eb->attrs, prefix_len + sbuf_len(eb->input), suffix_len, attr_none());
+        }
         if (hint_len > 0) {
-            (void)sbuf_insert_at(eb->input, sbuf_string(eb->hint), eb->pos);
-            attrbuf_insert_at(eb->attrs, eb->pos, hint_len, bbcode_style(env->bbcode, "ic-hint"));
+            (void)sbuf_insert_at(display, sbuf_string(eb->hint), display_pos);
+            attrbuf_insert_at(eb->attrs, display_pos, hint_len,
+                              bbcode_style(env->bbcode, "ic-hint"));
         }
     }
     const ssize_t view_rows = viewport.input_row_count + viewport.extra_row_count;
@@ -9304,7 +9442,7 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
 
     // Render the input viewport and then any helper/menu rows. These regions are intentionally
     // non-contiguous in the logical layout when input rows above or below the cursor are hidden.
-    edit_refresh_rows(env, eb, eb->input, eb->attrs, promptw, cpromptw, false, first_input_row,
+    edit_refresh_rows(env, eb, display, eb->attrs, promptw, cpromptw, false, first_input_row,
                       last_input_row, viewport.extra_row_count > 0, cursor_row_for_display,
                       cursor_line_for_display);
     if (visible_extra_rows > 0) {
@@ -9339,9 +9477,9 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         actual_prompt_width = promptw;
     } else if (line_numbers_enabled(env)) {
         bool cursor_row_is_continuation = false;
-        ssize_t input_len = sbuf_len(eb->input);
+        ssize_t input_len = sbuf_len(display);
         if (rc.row_start > 0 && rc.row_start <= input_len) {
-            cursor_row_is_continuation = (sbuf_char_at(eb->input, rc.row_start - 1) != '\n');
+            cursor_row_is_continuation = (sbuf_char_at(display, rc.row_start - 1) != '\n');
         }
 
         actual_prompt_width = indent_target;
@@ -9367,8 +9505,9 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
 
     (void)term_set_buffer_mode(env->term, bmode);
 
-    // restore input by removing the hint
-    sbuf_delete_at(eb->input, eb->pos, hint_len);
+    // Restore the editable input after rendering.
+    sbuf_delete_at(display, display_pos, hint_len);
+    sbuf_free(decorated);
     sbuf_delete_at(eb->extra, 0, sbuf_len(eb->hint_help));
     attrbuf_clear(eb->attrs);
     attrbuf_clear(eb->attrs_extra);
@@ -9473,13 +9612,19 @@ static void edit_flush_notifications(ic_env_t* env, editor_t* eb) {
     }
 }
 
-static void edit_process_readline_event(ic_env_t* env) {
+static bool edit_process_readline_event(ic_env_t* env) {
     if (env->readline_event_pending) {
         env->readline_event_pending = false;
         if (env->readline_event_callback != NULL) {
             env->readline_event_callback(env->readline_event_arg);
         }
+        if (env->editor_callback != NULL &&
+            env->editor_callback(IC_EDITOR_WAKE, KEY_NONE, env->editor_arg)) {
+            tty_defer_prepended_input(env->tty);
+            return true;
+        }
     }
+    return false;
 }
 
 static void edit_clear_screen(ic_env_t* env, editor_t* eb) {
@@ -15969,41 +16114,59 @@ static ssize_t edit_completion_preview_input_rows(ic_env_t* env, editor_t* eb, s
     ssize_t cpromptw = 0;
     edit_get_prompt_width(env, eb, false, &promptw, &cpromptw);
 
-    rowcol_t rc_dummy;
-    memset(&rc_dummy, 0, sizeof(rc_dummy));
+    const ssize_t layout_width = (eb->inputw > 0 ? eb->inputw : eb->termw);
+    const ssize_t replacement_end = replacement_start + ic_strlen(replacement);
+    rowcol_t start_rc = {0};
+    (void)sbuf_get_rc_at_pos(preview, layout_width, promptw, cpromptw, env->line_wrap_marker_width,
+                             replacement_start, &start_rc);
+    rowcol_t end_rc = {0};
+    (void)sbuf_get_rc_at_pos(preview, layout_width, promptw, cpromptw, env->line_wrap_marker_width,
+                             replacement_end, &end_rc);
+    rowcol_t rc_dummy = {0};
     ssize_t preview_rows =
-        sbuf_get_rc_at_pos(preview, eb->termw, promptw, cpromptw, env->line_wrap_marker_width,
+        sbuf_get_rc_at_pos(preview, layout_width, promptw, cpromptw, env->line_wrap_marker_width,
                            sbuf_len(preview), &rc_dummy);
 
-    ssize_t max_preview_rows =
+    ssize_t max_visible_rows =
         edit_available_terminal_rows(env, eb) - reserved_rows - edit_menu_status_rows(env, eb);
-    if (max_preview_rows < 1) {
-        max_preview_rows = 1;
+    if (max_visible_rows < 1) {
+        max_visible_rows = 1;
     }
-    max_preview_rows = edit_visible_input_row_count(env, eb, max_preview_rows);
-    if (env->completion_preview_lines < (size_t)max_preview_rows) {
-        max_preview_rows = (ssize_t)env->completion_preview_lines;
+    max_visible_rows = edit_visible_input_row_count(env, eb, max_visible_rows);
+
+    ssize_t clip_row = -1;
+    const ssize_t replacement_rows =
+        (end_rc.row >= start_rc.row ? (end_rc.row - start_rc.row + 1) : 1);
+    const size_t max_replacement_rows =
+        (env->completion_preview_lines < (size_t)max_visible_rows ? env->completion_preview_lines
+                                                                  : (size_t)max_visible_rows);
+    if (max_replacement_rows < (size_t)replacement_rows) {
+        clip_row = start_rc.row + (ssize_t)max_replacement_rows - 1;
     }
-    if (preview_rows > max_preview_rows) {
-        // Keep the beginning (and prompt) visible instead of scrolling to the end of a tall
+    const ssize_t effective_rows = (clip_row >= 0 ? clip_row + 1 : preview_rows);
+    if (edit_visible_input_row_count(env, eb, effective_rows) > max_visible_rows) {
+        clip_row = max_visible_rows - 1;
+    }
+    if (clip_row >= 0) {
+        // Keep the start of the preview visible instead of scrolling to the end of a tall
         // replacement. Only the temporary preview is shortened; acceptance applies the full text.
         // Leave room for the dots and cursor so the shortened preview stays on this row.
         const ssize_t marker_columns =
             (env->line_wrap_marker_width > 1 ? env->line_wrap_marker_width : 1);
         ssize_t last_columns =
-            eb->termw - (max_preview_rows == 1 ? promptw : cpromptw) - marker_columns - 3;
+            layout_width - (clip_row == 0 ? promptw : cpromptw) - marker_columns - 3;
         if (last_columns < 0) {
             last_columns = 0;
         }
         ssize_t visible_len =
-            sbuf_get_pos_at_rc(preview, eb->termw, promptw, cpromptw, env->line_wrap_marker_width,
-                               max_preview_rows - 1, last_columns);
+            sbuf_get_pos_at_rc(preview, layout_width, promptw, cpromptw,
+                               env->line_wrap_marker_width, clip_row, last_columns);
         if (visible_len < 0) {
             visible_len = 0;
         }
         rowcol_t visible_rc = {0};
-        (void)sbuf_get_rc_at_pos(preview, eb->termw, promptw, cpromptw, env->line_wrap_marker_width,
-                                 visible_len, &visible_rc);
+        (void)sbuf_get_rc_at_pos(preview, layout_width, promptw, cpromptw,
+                                 env->line_wrap_marker_width, visible_len, &visible_rc);
         if (visible_len > 0 && visible_rc.col > last_columns) {
             // A wide character can straddle the requested column.
             visible_len = sbuf_prev(preview, visible_len, NULL);
@@ -16013,7 +16176,7 @@ static ssize_t edit_completion_preview_input_rows(ic_env_t* env, editor_t* eb, s
             visible_len--;
         }
         *preview_len = visible_len;
-        preview_rows = max_preview_rows;
+        preview_rows = clip_row + 1;
     }
     sbuf_free(preview);
 
@@ -16793,9 +16956,18 @@ static void edit_vi_clamp_normal_cursor(editor_t* eb) {
     }
 }
 
+static void edit_vi_set_mode(ic_env_t* env, editor_t* eb, ic_vi_mode_t mode) {
+    if (eb->vi_mode != mode) {
+        eb->vi_mode = mode;
+        if (env->editor_callback != NULL) {
+            (void)env->editor_callback(IC_EDITOR_KEYMAP, KEY_NONE, env->editor_arg);
+        }
+    }
+}
+
 static void edit_vi_enter_insert(ic_env_t* env, editor_t* eb) {
     edit_vi_reset_pending(eb);
-    eb->vi_mode = IC_VI_MODE_INSERT;
+    edit_vi_set_mode(env, eb, IC_VI_MODE_INSERT);
     edit_refresh_hint(env, eb);
 }
 
@@ -16805,7 +16977,7 @@ static void edit_vi_enter_normal(ic_env_t* env, editor_t* eb) {
     sbuf_clear(eb->hint_help);
     completions_clear(env->completions);
     edit_clear_history_preview(eb);
-    eb->vi_mode = IC_VI_MODE_NORMAL;
+    edit_vi_set_mode(env, eb, IC_VI_MODE_NORMAL);
     ssize_t line_start = 0;
     ssize_t line_end = 0;
     if (edit_get_line_bounds(eb, &line_start, &line_end) && eb->pos > line_start) {
@@ -17477,7 +17649,7 @@ static bool edit_vi_handle_key(ic_env_t* env, editor_t* eb, code_t c) {
     if (c == IC_KEY_PASTE_START) {
         // Switch to insert mode so pasted bytes are never executed as Vi commands.
         edit_vi_reset_pending(eb);
-        eb->vi_mode = IC_VI_MODE_INSERT;
+        edit_vi_set_mode(env, eb, IC_VI_MODE_INSERT);
         return false;
     }
     if (eb->vi_pending_op == 0 && eb->vi_pending_find == 0 && !eb->vi_waiting_replace &&
@@ -18125,12 +18297,17 @@ static void edit_release_editor(ic_env_t* env, editor_t* eb) {
     sbuf_free(eb->mouse_status);
     sbuf_free(eb->hint);
     sbuf_free(eb->hint_help);
+    mem_free(env->mem, eb->display_prefix);
+    mem_free(env->mem, eb->display_suffix);
     sbuf_free(eb->history_prefix);
     history_snapshot_free(env->history, &eb->history_snapshot);
     mem_free(env->mem, eb->rendered_hint_snapshot);
     mem_free(env->mem, (void*)eb->prompt_text);
     mem_free(env->mem, eb->prompt_prefix_text);
 }
+
+static code_t edit_read_keys(ic_env_t* env, editor_t* eb, bool initial_requests_submit,
+                             bool recursive);
 
 static char* edit_line(ic_env_t* env, const char* prompt_text, const char* inline_right_text) {
     env->last_readline_disposition = IC_READLINE_DISPOSITION_ERROR;
@@ -18271,6 +18448,9 @@ static char* edit_line(ic_env_t* env, const char* prompt_text, const char* inlin
 
     // always a history entry for the current input
     history_begin_edit(env->history);
+    if (env->editor_callback != NULL) {
+        (void)env->editor_callback(IC_EDITOR_BEGIN, KEY_NONE, env->editor_arg);
+    }
 
     if (edit_update_status_message(env, &eb)) {
         if (eb.refresh_suppressed) {
@@ -18280,597 +18460,17 @@ static char* edit_line(ic_env_t* env, const char* prompt_text, const char* inlin
         }
     }
 
-    code_t c = KEY_NONE;  // current key code
-    bool has_pending_key = false;
-    code_t pending_key = KEY_NONE;
-    bool ctrl_c_pressed = false;
-    bool ctrl_d_pressed = false;
-    bool stop_event_received = false;
-    bool idle_timeout_received = false;
-    bool hint_delay_satisfied = false;
-    edit_note_input_activity(env, &eb);
-    eb.refresh_deadline_ms =
-        edit_deadline_after(edit_monotonic_time_ms(), env->prompt_refresh_interval);
-
-edit_loop_entry:
-    if (!initial_requests_submit) {
-        while (true) {
-            eb.main_key_dispatch = false;
-            edit_process_readline_event(env);
-            if (eb.refresh_deferred && !eb.refresh_suppressed &&
-                (eb.request_submit || !tty_input_pending(env->tty))) {
-                edit_flush_deferred_refresh(env, &eb);
-            }
-            if (edit_update_status_message(env, &eb)) {
-                if (eb.refresh_suppressed) {
-                    eb.refresh_pending = true;
-                } else {
-                    edit_refresh(env, &eb);
-                }
-            }
-            edit_flush_notifications(env, &eb);
-
-            if (eb.request_submit) {
-                edit_clear_history_preview(&eb);
-                if (edit_expand_abbreviation_if_needed(env, &eb, false)) {
-                    edit_refresh(env, &eb);
-                }
-                if (!edit_prepare_submission(env, &eb)) {
-                    continue;
-                }
-                c = KEY_ENTER;
-                break;
-            }
-
-            if (has_pending_key) {
-                c = pending_key;
-                has_pending_key = false;
-            } else {
-                term_flush(env->term);
-                // Wheel bursts prevent a synchronous position query once input is queued.
-                // Locate a scrollable editor while idle, then maintain the cache on redraw.
-                if (eb.input_scrollbar.rows > 0 && eb.mouse_reporting_enabled &&
-                    !eb.refresh_suppressed && !eb.last_screen_cursor_known &&
-                    !eb.input_scrollbar_cursor_query_attempted && !tty_input_pending(env->tty)) {
-                    eb.input_scrollbar_cursor_query_attempted = true;
-                    (void)edit_query_screen_cursor_pos(env, &eb);
-                }
-                if (env->idle_timeout > 0 || eb.status_message_refresh_pending ||
-                    edit_prompt_refresh_enabled(env)) {
-                    while (true) {
-                        // A negative wait blocks until input arrives.
-                        long idle_remaining =
-                            (env->idle_timeout > 0 ? edit_milliseconds_until(eb.idle_deadline_ms)
-                                                   : -1);
-                        if (idle_remaining == 0) {
-                            idle_timeout_received = true;
-                            c = KEY_NONE;
-                            break;
-                        }
-
-                        long wait_ms = idle_remaining;
-                        if (eb.status_message_refresh_pending &&
-                            env->status_message_callback != NULL) {
-                            long status_remaining =
-                                edit_milliseconds_until(eb.status_message_deadline_ms);
-                            if (wait_ms < 0 || status_remaining < wait_ms) {
-                                wait_ms = status_remaining;
-                            }
-                        }
-                        bool waiting_for_hint =
-                            (!hint_delay_satisfied && env->hint_delay > 0 && sbuf_len(eb.hint) > 0);
-                        int64_t hint_deadline_ms = eb.last_activity_ms + (int64_t)env->hint_delay;
-                        if (waiting_for_hint) {
-                            long hint_remaining = edit_milliseconds_until(hint_deadline_ms);
-                            if (hint_remaining == 0) {
-                                edit_refresh(env, &eb);
-                                hint_delay_satisfied = true;
-                                continue;
-                            }
-                            if (wait_ms < 0 || hint_remaining < wait_ms) {
-                                wait_ms = hint_remaining;
-                            }
-                        }
-                        if (edit_prompt_refresh_enabled(env)) {
-                            if (edit_run_prompt_refresh(env, &eb)) {
-                                continue;
-                            }
-                            long refresh_remaining =
-                                edit_milliseconds_until(eb.refresh_deadline_ms);
-                            if (wait_ms < 0 || refresh_remaining < wait_ms) {
-                                wait_ms = refresh_remaining;
-                            }
-                        }
-
-                        if (tty_read_timeout(env->tty, wait_ms, &c)) {
-                            if (c != KEY_EVENT_RESIZE && c != KEY_EVENT_READLINE) {
-                                edit_note_input_activity(env, &eb);
-                                hint_delay_satisfied = false;
-                                if (waiting_for_hint) {
-                                    sbuf_clear(eb.hint);
-                                    sbuf_clear(eb.hint_help);
-                                }
-                            }
-                            break;
-                        }
-
-                        if (env->idle_timeout > 0 &&
-                            edit_milliseconds_until(eb.idle_deadline_ms) == 0) {
-                            idle_timeout_received = true;
-                            c = KEY_NONE;
-                            break;
-                        }
-                        if (eb.status_message_refresh_pending &&
-                            env->status_message_callback != NULL &&
-                            edit_milliseconds_until(eb.status_message_deadline_ms) == 0) {
-                            eb.status_message_refresh_pending = false;
-                            env->status_message_debounce_active = true;
-                            if (edit_update_status_message(env, &eb)) {
-                                edit_refresh(env, &eb);
-                            }
-                            env->status_message_debounce_active = false;
-                            continue;
-                        }
-                        if (waiting_for_hint && edit_milliseconds_until(hint_deadline_ms) == 0) {
-                            edit_refresh(env, &eb);
-                            hint_delay_satisfied = true;
-                            continue;
-                        }
-                        if (edit_prompt_refresh_enabled(env) &&
-                            edit_milliseconds_until(eb.refresh_deadline_ms) == 0) {
-                            continue;
-                        }
-
-                        // An asynchronous terminal notification woke the reader.
-                        // Let the normal resize/event path process it without
-                        // treating it as user activity.
-                        c = KEY_NONE;
-                        break;
-                    }
-                } else if (env->hint_delay <= 0 || sbuf_len(eb.hint) == 0) {
-                    c = tty_read(env->tty);
-                } else {
-                    if (!tty_read_timeout(env->tty, env->hint_delay, &c)) {
-                        if (sbuf_len(eb.hint) > 0) {
-                            edit_refresh(env, &eb);
-                        }
-                        c = tty_read(env->tty);
-                    } else if (c != KEY_EVENT_READLINE && c != KEY_EVENT_RESIZE) {
-                        // clear the pending hint if we got input before the delay
-                        // expired
-                        sbuf_clear(eb.hint);
-                        sbuf_clear(eb.hint_help);
-                    }
-                }
-            }
-
-            if (idle_timeout_received) {
-                break;
-            }
-
-            // update terminal in case of a resize (also detect polling changes)
-            bool should_resize = c == KEY_EVENT_RESIZE || tty_term_resize_event(env->tty);
-            // Pasted bytes skip the size poll: SIGWINCH still reports a resize during a paste.
-            if (!should_resize && !eb.refresh_suppressed && term_update_dim(env->term)) {
-                should_resize = true;
-            }
-            if (should_resize) {
-                (void)edit_resize(env, &eb);
-            }
-
-            if (c == KEY_EVENT_RESIZE) {
-                continue;
-            }
-            if (c == KEY_EVENT_READLINE) {
-                env->readline_event_pending = true;
-                continue;
-            }
-
-            if (!eb.refresh_suppressed) {
-                const bool vi_normal = (env->vi_mode_enabled && eb.vi_mode == IC_VI_MODE_NORMAL);
-                const bool burst_key = !vi_normal && edit_key_is_burst_edit(c);
-                if (eb.refresh_deferred && !burst_key) {
-                    // Other keys may read the hint, menus, or screen layout: draw first.
-                    edit_flush_deferred_refresh(env, &eb);
-                }
-                eb.burst_key = burst_key;
-                eb.main_key_dispatch = true;
-            }
-
-            if (eb.refresh_suppressed && c != IC_KEY_PASTE_END && c != KEY_EVENT_STOP &&
-                c != KEY_EVENT_INTERRUPT) {
-                // pasted bytes are data: insert text literally and drop control keys,
-                // bindings, and abbreviations so a paste can never submit the line.
-                unicode_t uchr = 0;
-                if (c == KEY_TAB || (c == KEY_LINEFEED && !env->singleline_only)) {
-                    edit_insert_unicode(env, &eb, c == KEY_TAB ? '\t' : '\n');
-                } else if (code_is_unicode(c, &uchr)) {
-                    edit_insert_unicode(env, &eb, uchr);
-                }
-                continue;
-            }
-
-            ssize_t scrollbar_row = eb.cur_row;
-            if (edit_scrollbar_event(env, &eb, &eb.input_scrollbar, c,
-                                     eb.mouse_reporting_enabled && env->show_scrollbars,
-                                     &eb.input_scrollbar.scroll_offset, &scrollbar_row)) {
-                eb.input_scrollbar.scroll_pending =
-                    (eb.input_scrollbar.scroll_offset != eb.view_first_row);
-                if (scrollbar_row != eb.cur_row) {
-                    rowcol_t scrollbar_rc = {0};
-                    (void)edit_get_rowcol(env, &eb, &scrollbar_rc);
-                    edit_set_pos_at_rowcol(env, &eb, scrollbar_row, scrollbar_rc.col);
-                } else if (eb.input_scrollbar.scroll_pending) {
-                    edit_refresh(env, &eb);
-                }
-                continue;
-            }
-
-            if (edit_maybe_resume_smart_mouse_reporting(env, &eb, c)) {
-                continue;
-            }
-
-            if (edit_handle_input_scroll_wheel(env, &eb, c)) {
-                continue;
-            }
-
-            if (eb.completion_auto_menu_visible && edit_menu_controls_handle_key(env, c)) {
-                edit_refresh_completion_auto_menu(env, &eb, false);
-                continue;
-            }
-
-            if (eb.completion_auto_menu_visible && (c == KEY_LINEFEED || c == WITH_ALT('r'))) {
-                if (c == KEY_LINEFEED) {
-                    eb.completion_menu_maximized = !eb.completion_menu_maximized;
-                } else {
-                    eb.clear_to_end_on_refresh = true;
-                }
-                edit_refresh_completion_auto_menu(env, &eb, false);
-                continue;
-            }
-
-            // Activate before dismissing the passive list or yielding wheel input to the
-            // terminal in smart mouse mode. The displayed candidates remain the source.
-            if (edit_handle_completion_auto_menu_key(env, &eb, c)) {
-                continue;
-            }
-
-            // clear hint only after a potential resize (so resize row calculations
-            // are correct)
-            const bool had_hint = (sbuf_len(eb.hint) > 0);
-            char* pending_hint = (had_hint ? sbuf_strdup(eb.hint) : NULL);
-            const char* hint_source =
-                (had_hint ? completions_get_source(env->completions, 0) : NULL);
-            const bool spell_hint = (hint_source != NULL && strcmp(hint_source, "spell") == 0);
-            sbuf_clear(eb.hint);
-            sbuf_clear(eb.hint_help);
-
-            // Preserve the passive layout for mouse hit testing and resize events. Keyboard
-            // input dismisses the old rendering; editing operations rebuild it for the new buffer.
-            const code_t base_key = KEY_NO_MODS(c);
-            if (eb.completion_auto_menu_visible && c != KEY_NONE && c != KEY_EVENT_RESIZE &&
-                base_key != KEY_EVENT_MOUSE_OTHER && base_key != KEY_EVENT_MOUSE_WHEEL_UP &&
-                base_key != KEY_EVENT_MOUSE_WHEEL_DOWN && base_key != KEY_EVENT_FOCUS_IN &&
-                base_key != KEY_EVENT_FOCUS_OUT) {
-                eb.completion_auto_menu_visible = false;
-                eb.completion_menu_maximized = false;
-                sbuf_clear(eb.extra);
-                completions_clear(env->completions);
-                if (code_is_virt_key(c)) {
-                    edit_refresh(env, &eb);
-                }
-                if (c == KEY_ESC) {
-                    eb.completion_auto_menu_dismissed = true;
-                    mem_free(eb.mem, pending_hint);
-                    if (env->vi_mode_enabled && eb.vi_mode == IC_VI_MODE_INSERT) {
-                        edit_vi_enter_normal(env, &eb);
-                    }
-                    continue;  // preserve input and wait for explicit completion to resume
-                               // suggestions
-                }
-            }
-
-            if (env->vi_mode_enabled && edit_vi_handle_key(env, &eb, c)) {
-                mem_free(eb.mem, pending_hint);
-                continue;
-            }
-
-            bool request_submit = false;
-
-            if (c == KEY_CTRL_O) {
-                c = KEY_ENTER;
-            }
-
-            if (edit_key_resets_last_arg_state(env, c)) {
-                edit_reset_last_arg_state(&eb);
-            }
-
-            // if the user tries to move into a hint with right-cursor or end, either
-            // materialize it or fall back to completion logic
-            if ((c == KEY_RIGHT || c == KEY_END) && had_hint) {
-                bool allow_force_completion = (c == KEY_END) || edit_pos_is_at_row_end(env, &eb);
-                if (allow_force_completion) {
-                    if (pending_hint != NULL && editor_pos_is_at_end(&eb) && !spell_hint) {
-                        // Apply the inline hint directly when already at the end of the input
-                        editor_start_modify(&eb);
-                        ssize_t new_pos = sbuf_insert_at(eb.input, pending_hint, eb.pos);
-                        if (new_pos >= 0) {
-                            eb.pos = new_pos;
-                        }
-                        edit_refresh_hint(env, &eb);
-                        mem_free(eb.mem, pending_hint);
-                        pending_hint = NULL;
-                        continue;
-                    }
-                    edit_generate_completions(env, &eb, true);
-                    c = KEY_NONE;
-                }
-            }
-
-            if ((c < IC_KEY_EVENT_BASE || c >= IC_KEY_UNICODE_MAX) &&
-                key_binding_execute(env, &eb, c)) {
-                mem_free(eb.mem, pending_hint);
-                continue;
-            }
-
-            if (edit_key_is_mouse_toggle_binding(env, c)) {
-                edit_toggle_mouse_reporting(env, &eb);
-                mem_free(eb.mem, pending_hint);
-                continue;
-            }
-
-            bool terminal_selection = false;
-            if (edit_should_auto_suspend_mouse_reporting(env, &eb, c, &terminal_selection)) {
-                edit_set_mouse_auto_suspended(env, &eb, true, terminal_selection);
-                mem_free(eb.mem, pending_hint);
-                continue;
-            }
-
-            if (eb.mouse_reporting_enabled && KEY_NO_MODS(c) == KEY_EVENT_MOUSE_OTHER &&
-                (edit_activate_completion_auto_menu_on_click(env, &eb) ||
-                 edit_handle_mouse_click(env, &eb, pending_hint))) {
-                mem_free(eb.mem, pending_hint);
-                continue;
-            }
-
-            mem_free(eb.mem, pending_hint);
-
-            if (c == KEY_ENTER) {
-                edit_clear_history_preview(&eb);
-                if (!env->singleline_only && editor_pos_is_at_end(&eb) && eb.pos > 0 &&
-                    sbuf_string(eb.input)[eb.pos - 1] == env->multiline_eol &&
-                    edit_pos_is_at_row_end(env, &eb)) {
-                    // At the end of the buffer, start a new row after a line-continuation.
-                    // A continuation on an earlier line is already followed by content, so Enter
-                    // there submits the complete buffer instead of adding another continuation.
-                    edit_multiline_eol(env, &eb);
-                } else if (!env->singleline_only && edit_pos_is_inside_auto_pair(env, &eb)) {
-                    // Enter inside `{}`, `()`, or `[]` opens an indented block instead of
-                    // submitting.
-                    edit_insert_auto_indented_linefeed(env, &eb);
-                } else {
-                    if (edit_expand_abbreviation_if_needed(env, &eb, false)) {
-                        edit_refresh(env, &eb);
-                    }
-                    request_submit = true;
-                }
-            } else if (c == KEY_CTRL_D) {
-                if (eb.pos == 0 && editor_pos_is_at_end(&eb)) {
-                    ctrl_d_pressed = true;
-                    break;  // ctrl+D on empty quits with CTRL+D token
-                }
-                edit_delete_char(env, &eb);  // otherwise it is like delete
-            } else if (c == KEY_CTRL_C || c == KEY_EVENT_STOP || c == KEY_EVENT_INTERRUPT) {
-                edit_clear_history_preview(&eb);
-                if (c == KEY_EVENT_STOP) {
-                    stop_event_received = true;
-                }
-                ctrl_c_pressed = true;
-                break;  // ctrl+C or STOP event quits with CTRL+C token
-            } else if (c == KEY_ESC) {
-                edit_clear_history_preview(&eb);
-                if (eb.pos == 0 && editor_pos_is_at_end(&eb)) {
-                    // Keep the prompt in place when ESC is pressed on an empty buffer.
-                    continue;
-                }
-                edit_delete_all(env, &eb);  // otherwise delete the current input
-            } else if (c == KEY_BELL /* ^G */) {
-                edit_delete_all(env, &eb);
-                break;  // ctrl+G cancels (and returns empty input)
-            }
-
-            // Editing Operations
-            else {
-                switch (c) {
-                        // events
-                    case KEY_EVENT_AUTOTAB:
-                        edit_generate_completions(env, &eb, true);
-                        break;
-                    case IC_KEY_PASTE_START:  // bracketed paste start marker
-                        eb.refresh_suppressed = true;
-                        eb.refresh_pending = false;
-                        eb.paste_known_prefix = 0;
-                        break;
-                    case IC_KEY_PASTE_END:  // bracketed paste end marker
-                        eb.refresh_suppressed = false;
-                        eb.paste_known_prefix = 0;
-                        if (eb.refresh_pending) {
-                            eb.refresh_pending = false;
-                            if (env->completion_auto_menu) {
-                                edit_refresh_hint(env, &eb);
-                            } else {
-                                edit_refresh(env, &eb);
-                            }
-                        }
-                        break;
-
-                    // completion, history, help, undo
-                    case KEY_TAB:
-                    case WITH_ALT('?'):
-                        edit_generate_completions(env, &eb, false);
-                        break;
-                    case KEY_CTRL_R:
-                    case KEY_CTRL_S:
-                        edit_history_search_with_current_line(env, &eb);
-                        break;
-                    case WITH_ALT('p'):
-                    case WITH_ALT('P'):
-                        edit_command_palette(env, &eb);
-                        break;
-                    case KEY_CTRL_P:
-                        edit_history_prev(env, &eb);
-                        break;
-                    case KEY_CTRL_N:
-                    case WITH_SHIFT(KEY_DOWN):
-                        edit_history_next(env, &eb);
-                        break;
-                    case KEY_CTRL_L:
-                        edit_clear_screen(env, &eb);
-                        break;
-                    case KEY_CTRL_Z:
-                    case WITH_CTRL('_'):
-                        edit_undo_restore(env, &eb);
-                        break;
-                    case KEY_CTRL_Y:
-                        edit_redo_restore(env, &eb);
-                        break;
-                    case KEY_F1:
-                        edit_show_help(env, &eb);
-                        break;
-
-                    // navigation
-                    case KEY_LEFT:
-                    case KEY_CTRL_B:
-                        edit_cursor_left(env, &eb);
-                        break;
-                    case KEY_RIGHT:
-                    case KEY_CTRL_F:
-                        if (!env->completion_auto_menu && eb.pos == sbuf_len(eb.input) &&
-                            edit_pos_is_at_row_end(env, &eb)) {
-                            edit_generate_completions(env, &eb, false);
-                        } else {
-                            edit_cursor_right(env, &eb);
-                        }
-                        break;
-                    case KEY_UP:
-                        edit_cursor_row_up(env, &eb);
-                        break;
-                    case WITH_SHIFT(KEY_UP):
-                        edit_history_prev_with_spell(env, &eb);
-                        break;
-                    case KEY_DOWN:
-                        edit_cursor_row_down(env, &eb);
-                        break;
-                    case KEY_HOME:
-                    case KEY_CTRL_A:
-                        edit_cursor_line_start(env, &eb);
-                        break;
-                    case KEY_END:
-                    case KEY_CTRL_E:
-                        edit_cursor_line_end(env, &eb);
-                        break;
-                    case KEY_CTRL_LEFT:
-                    case WITH_SHIFT(KEY_LEFT):
-                    case WITH_ALT('b'):
-                        edit_cursor_prev_word(env, &eb);
-                        break;
-                    case KEY_CTRL_RIGHT:
-                    case WITH_SHIFT(KEY_RIGHT):
-                    case WITH_ALT('f'):
-                        if (!env->completion_auto_menu && eb.pos == sbuf_len(eb.input) &&
-                            edit_pos_is_at_row_end(env, &eb)) {
-                            edit_generate_completions(env, &eb, false);
-                        } else {
-                            edit_cursor_next_word(env, &eb);
-                        }
-                        break;
-                    case KEY_CTRL_HOME:
-                    case WITH_SHIFT(KEY_HOME):
-                    case KEY_PAGEUP:
-                    case WITH_ALT('<'):
-                        edit_cursor_to_start(env, &eb);
-                        break;
-                    case KEY_CTRL_END:
-                    case WITH_SHIFT(KEY_END):
-                    case KEY_PAGEDOWN:
-                    case WITH_ALT('>'):
-                        edit_cursor_to_end(env, &eb);
-                        break;
-                    case WITH_ALT('m'):
-                        edit_cursor_match_brace(env, &eb);
-                        break;
-
-                    // deletion
-                    case KEY_BACKSP:
-                        edit_backspace(env, &eb);
-                        break;
-                    case KEY_DEL:
-                        edit_delete_char(env, &eb);
-                        break;
-                    case WITH_ALT('d'):
-                        edit_delete_to_end_of_word(env, &eb);
-                        break;
-                    case KEY_CTRL_W:
-                        edit_delete_to_start_of_ws_word(env, &eb);
-                        break;
-                    case WITH_ALT(KEY_DEL):
-                    case WITH_ALT(KEY_BACKSP):
-                        edit_delete_to_start_of_word(env, &eb);
-                        break;
-                    case KEY_CTRL_U:
-                        edit_delete_to_start_of_line(env, &eb);
-                        break;
-                    case KEY_CTRL_K:
-                        edit_delete_to_end_of_line(env, &eb);
-                        break;
-                    case KEY_CTRL_T:
-                        edit_swap_char(env, &eb);
-                        break;
-                    case WITH_ALT('.'):
-                    case WITH_ALT('_'):
-                        edit_yank_last_arg(env, &eb);
-                        break;
-
-                    // Editing
-                    case KEY_SHIFT_TAB:
-                    case KEY_LINEFEED:  // '\n' (ctrl+J, shift+enter)
-                        if (!env->singleline_only) {
-                            edit_insert_char(env, &eb, '\n');
-                        }
-                        break;
-                    default: {
-                        char chr;
-                        unicode_t uchr;
-                        if (code_is_ascii_char(c, &chr)) {
-                            edit_insert_char(env, &eb, chr);
-                        } else if (code_is_unicode(c, &uchr)) {
-                            edit_insert_unicode(env, &eb, uchr);
-                        }
-                        break;
-                    }
-                }
-            }
-
-            if (request_submit || eb.request_submit) {
-                if (!edit_prepare_submission(env, &eb)) {
-                    continue;
-                }
-                c = KEY_ENTER;
-                break;
-            }
-        }
-    } else {
-        if (!edit_should_submit_current_buffer(env, &eb) && !env->singleline_only) {
-            initial_requests_submit = false;
-            edit_insert_auto_indented_linefeed(env, &eb);
-            goto edit_loop_entry;
-        }
-        (void)edit_expand_abbreviation_if_needed(env, &eb, false);
-        c = KEY_ENTER;
-    }
+    const code_t c = edit_read_keys(env, &eb, initial_requests_submit, false);
+    const bool idle_timeout_received = c == KEY_NONE;
+    const bool ctrl_d_pressed = c == KEY_CTRL_D;
+    const bool stop_event_received = c == KEY_EVENT_STOP;
+    const bool ctrl_c_pressed = stop_event_received || c == KEY_CTRL_C || c == KEY_EVENT_INTERRUPT;
 
     edit_scrollbar_release(env, &eb, &eb.input_scrollbar);
     eb.input_scrollbar_suppressed = true;
+    if (!idle_timeout_received && env->editor_callback != NULL) {
+        (void)env->editor_callback(IC_EDITOR_END, c, env->editor_arg);
+    }
     edit_process_readline_event(env);
     edit_flush_notifications(env, &eb);
 
@@ -18952,6 +18552,616 @@ edit_loop_entry:
     edit_release_editor(env, &eb);
     return res;
 }
+
+static code_t edit_read_keys(ic_env_t* env, editor_t* eb, bool initial_requests_submit,
+                             bool recursive) {
+    code_t c = KEY_NONE;  // current key code
+    bool has_pending_key = false;
+    bool submit_after_key = false;
+    code_t pending_key = KEY_NONE;
+    bool idle_timeout_received = false;
+    bool hint_delay_satisfied = false;
+    edit_note_input_activity(env, eb);
+    eb->refresh_deadline_ms =
+        edit_deadline_after(edit_monotonic_time_ms(), env->prompt_refresh_interval);
+
+edit_loop_entry:
+    if (!initial_requests_submit) {
+        while (true) {
+            eb->main_key_dispatch = false;
+            // A descriptor handler can accept the line during a pending key read.
+            if (edit_process_readline_event(env) && eb->request_submit) {
+                eb->request_submit = false;
+                submit_after_key = true;
+            }
+            if (eb->refresh_deferred && !eb->refresh_suppressed &&
+                (eb->request_submit || !tty_input_pending(env->tty))) {
+                edit_flush_deferred_refresh(env, eb);
+            }
+            if (edit_update_status_message(env, eb)) {
+                if (eb->refresh_suppressed) {
+                    eb->refresh_pending = true;
+                } else {
+                    edit_refresh(env, eb);
+                }
+            }
+            edit_flush_notifications(env, eb);
+
+            if (eb->request_interrupt) {
+                eb->request_interrupt = false;
+                return KEY_EVENT_INTERRUPT;
+            }
+            if (eb->request_submit) {
+                edit_clear_history_preview(eb);
+                if (edit_expand_abbreviation_if_needed(env, eb, false)) {
+                    edit_refresh(env, eb);
+                }
+                if (!recursive && !edit_prepare_submission(env, eb)) {
+                    continue;
+                }
+                c = KEY_ENTER;
+                break;
+            }
+
+            if (has_pending_key) {
+                c = pending_key;
+                has_pending_key = false;
+            } else {
+                term_flush(env->term);
+                // Wheel bursts prevent a synchronous position query once input is queued.
+                // Locate a scrollable editor while idle, then maintain the cache on redraw.
+                if (eb->input_scrollbar.rows > 0 && eb->mouse_reporting_enabled &&
+                    !eb->refresh_suppressed && !eb->last_screen_cursor_known &&
+                    !eb->input_scrollbar_cursor_query_attempted && !tty_input_pending(env->tty)) {
+                    eb->input_scrollbar_cursor_query_attempted = true;
+                    (void)edit_query_screen_cursor_pos(env, eb);
+                }
+                if (env->idle_timeout > 0 || eb->status_message_refresh_pending ||
+                    edit_prompt_refresh_enabled(env)) {
+                    while (true) {
+                        // A negative wait blocks until input arrives.
+                        long idle_remaining =
+                            (env->idle_timeout > 0 ? edit_milliseconds_until(eb->idle_deadline_ms)
+                                                   : -1);
+                        if (idle_remaining == 0) {
+                            idle_timeout_received = true;
+                            c = KEY_NONE;
+                            break;
+                        }
+
+                        long wait_ms = idle_remaining;
+                        if (eb->status_message_refresh_pending &&
+                            env->status_message_callback != NULL) {
+                            long status_remaining =
+                                edit_milliseconds_until(eb->status_message_deadline_ms);
+                            if (wait_ms < 0 || status_remaining < wait_ms) {
+                                wait_ms = status_remaining;
+                            }
+                        }
+                        bool waiting_for_hint = (!hint_delay_satisfied && env->hint_delay > 0 &&
+                                                 sbuf_len(eb->hint) > 0);
+                        int64_t hint_deadline_ms = eb->last_activity_ms + (int64_t)env->hint_delay;
+                        if (waiting_for_hint) {
+                            long hint_remaining = edit_milliseconds_until(hint_deadline_ms);
+                            if (hint_remaining == 0) {
+                                edit_refresh(env, eb);
+                                hint_delay_satisfied = true;
+                                continue;
+                            }
+                            if (wait_ms < 0 || hint_remaining < wait_ms) {
+                                wait_ms = hint_remaining;
+                            }
+                        }
+                        if (edit_prompt_refresh_enabled(env)) {
+                            if (edit_run_prompt_refresh(env, eb)) {
+                                continue;
+                            }
+                            long refresh_remaining =
+                                edit_milliseconds_until(eb->refresh_deadline_ms);
+                            if (wait_ms < 0 || refresh_remaining < wait_ms) {
+                                wait_ms = refresh_remaining;
+                            }
+                        }
+
+                        if (tty_read_timeout(env->tty, wait_ms, &c)) {
+                            if (c != KEY_EVENT_RESIZE && c != KEY_EVENT_READLINE) {
+                                edit_note_input_activity(env, eb);
+                                hint_delay_satisfied = false;
+                                if (waiting_for_hint) {
+                                    sbuf_clear(eb->hint);
+                                    sbuf_clear(eb->hint_help);
+                                }
+                            }
+                            break;
+                        }
+
+                        if (env->idle_timeout > 0 &&
+                            edit_milliseconds_until(eb->idle_deadline_ms) == 0) {
+                            idle_timeout_received = true;
+                            c = KEY_NONE;
+                            break;
+                        }
+                        if (eb->status_message_refresh_pending &&
+                            env->status_message_callback != NULL &&
+                            edit_milliseconds_until(eb->status_message_deadline_ms) == 0) {
+                            eb->status_message_refresh_pending = false;
+                            env->status_message_debounce_active = true;
+                            if (edit_update_status_message(env, eb)) {
+                                edit_refresh(env, eb);
+                            }
+                            env->status_message_debounce_active = false;
+                            continue;
+                        }
+                        if (waiting_for_hint && edit_milliseconds_until(hint_deadline_ms) == 0) {
+                            edit_refresh(env, eb);
+                            hint_delay_satisfied = true;
+                            continue;
+                        }
+                        if (edit_prompt_refresh_enabled(env) &&
+                            edit_milliseconds_until(eb->refresh_deadline_ms) == 0) {
+                            continue;
+                        }
+
+                        // An asynchronous terminal notification woke the reader.
+                        // Let the normal resize/event path process it without
+                        // treating it as user activity.
+                        c = KEY_NONE;
+                        break;
+                    }
+                } else if (env->hint_delay <= 0 || sbuf_len(eb->hint) == 0) {
+                    c = tty_read(env->tty);
+                } else {
+                    if (!tty_read_timeout(env->tty, env->hint_delay, &c)) {
+                        if (sbuf_len(eb->hint) > 0) {
+                            edit_refresh(env, eb);
+                        }
+                        c = tty_read(env->tty);
+                    } else if (c != KEY_EVENT_READLINE && c != KEY_EVENT_RESIZE) {
+                        // clear the pending hint if we got input before the delay
+                        // expired
+                        sbuf_clear(eb->hint);
+                        sbuf_clear(eb->hint_help);
+                    }
+                }
+            }
+
+            if (idle_timeout_received) {
+                break;
+            }
+
+            // update terminal in case of a resize (also detect polling changes)
+            bool should_resize = c == KEY_EVENT_RESIZE || tty_term_resize_event(env->tty);
+            // Pasted bytes skip the size poll: SIGWINCH still reports a resize during a paste.
+            if (!should_resize && !eb->refresh_suppressed && term_update_dim(env->term)) {
+                should_resize = true;
+            }
+            if (should_resize) {
+                (void)edit_resize(env, eb);
+            }
+
+            if (c == KEY_EVENT_RESIZE) {
+                continue;
+            }
+            if (c == KEY_EVENT_READLINE) {
+                env->readline_event_pending = true;
+                continue;
+            }
+
+            if (!eb->refresh_suppressed) {
+                const bool vi_normal = (env->vi_mode_enabled && eb->vi_mode == IC_VI_MODE_NORMAL);
+                const bool burst_key = !vi_normal && edit_key_is_burst_edit(c);
+                if (eb->refresh_deferred && !burst_key) {
+                    // Other keys may read the hint, menus, or screen layout: draw first.
+                    edit_flush_deferred_refresh(env, eb);
+                }
+                eb->burst_key = burst_key;
+                eb->main_key_dispatch = true;
+            }
+
+            if (eb->refresh_suppressed && c != IC_KEY_PASTE_END && c != KEY_EVENT_STOP &&
+                c != KEY_EVENT_INTERRUPT) {
+                // Paste never dispatches a key binding or submits the line.
+                unicode_t uchr = 0;
+                if (c == KEY_TAB || (c == KEY_LINEFEED && !env->singleline_only)) {
+                    edit_insert_unicode(env, eb, c == KEY_TAB ? '\t' : '\n');
+                } else if (code_is_unicode(c, &uchr)) {
+                    edit_insert_unicode(env, eb, uchr);
+                } else if (c > 0 && c < KEY_SPACE && c != KEY_ESC && c != KEY_LINEFEED &&
+                           env->editor_callback != NULL &&
+                           env->editor_callback(IC_EDITOR_PASTE_CONTROL, c, env->editor_arg)) {
+                    edit_insert_unicode(env, eb, c);
+                }
+                continue;
+            }
+
+            ssize_t scrollbar_row = eb->cur_row;
+            if (edit_scrollbar_event(env, eb, &eb->input_scrollbar, c,
+                                     eb->mouse_reporting_enabled && env->show_scrollbars,
+                                     &eb->input_scrollbar.scroll_offset, &scrollbar_row)) {
+                eb->input_scrollbar.scroll_pending =
+                    (eb->input_scrollbar.scroll_offset != eb->view_first_row);
+                if (scrollbar_row != eb->cur_row) {
+                    rowcol_t scrollbar_rc = {0};
+                    (void)edit_get_rowcol(env, eb, &scrollbar_rc);
+                    edit_set_pos_at_rowcol(env, eb, scrollbar_row, scrollbar_rc.col);
+                } else if (eb->input_scrollbar.scroll_pending) {
+                    edit_refresh(env, eb);
+                }
+                continue;
+            }
+
+            if (edit_maybe_resume_smart_mouse_reporting(env, eb, c)) {
+                continue;
+            }
+
+            if (edit_handle_input_scroll_wheel(env, eb, c)) {
+                continue;
+            }
+
+            if (eb->completion_auto_menu_visible && edit_menu_controls_handle_key(env, c)) {
+                edit_refresh_completion_auto_menu(env, eb, false);
+                continue;
+            }
+
+            if (eb->completion_auto_menu_visible && (c == KEY_LINEFEED || c == WITH_ALT('r'))) {
+                if (c == KEY_LINEFEED) {
+                    eb->completion_menu_maximized = !eb->completion_menu_maximized;
+                } else {
+                    eb->clear_to_end_on_refresh = true;
+                }
+                edit_refresh_completion_auto_menu(env, eb, false);
+                continue;
+            }
+
+            // Activate before dismissing the passive list or yielding wheel input to the
+            // terminal in smart mouse mode. The displayed candidates remain the source.
+            if (edit_handle_completion_auto_menu_key(env, eb, c)) {
+                continue;
+            }
+
+            // clear hint only after a potential resize (so resize row calculations
+            // are correct)
+            const bool had_hint = (sbuf_len(eb->hint) > 0);
+            char* pending_hint = (had_hint ? sbuf_strdup(eb->hint) : NULL);
+            const char* hint_source =
+                (had_hint ? completions_get_source(env->completions, 0) : NULL);
+            const bool spell_hint = (hint_source != NULL && strcmp(hint_source, "spell") == 0);
+            sbuf_clear(eb->hint);
+            sbuf_clear(eb->hint_help);
+
+            // Preserve the passive layout for mouse hit testing and resize events. Keyboard
+            // input dismisses the old rendering; editing operations rebuild it for the new buffer.
+            const code_t base_key = KEY_NO_MODS(c);
+            if (eb->completion_auto_menu_visible && c != KEY_NONE && c != KEY_EVENT_RESIZE &&
+                base_key != KEY_EVENT_MOUSE_OTHER && base_key != KEY_EVENT_MOUSE_WHEEL_UP &&
+                base_key != KEY_EVENT_MOUSE_WHEEL_DOWN && base_key != KEY_EVENT_FOCUS_IN &&
+                base_key != KEY_EVENT_FOCUS_OUT) {
+                eb->completion_auto_menu_visible = false;
+                eb->completion_menu_maximized = false;
+                sbuf_clear(eb->extra);
+                completions_clear(env->completions);
+                if (code_is_virt_key(c)) {
+                    edit_refresh(env, eb);
+                }
+                if (c == KEY_ESC) {
+                    eb->completion_auto_menu_dismissed = true;
+                    mem_free(eb->mem, pending_hint);
+                    if (env->vi_mode_enabled && eb->vi_mode == IC_VI_MODE_INSERT) {
+                        edit_vi_enter_normal(env, eb);
+                    }
+                    continue;  // preserve input and wait for explicit completion to resume
+                               // suggestions
+                }
+            }
+
+            if (submit_after_key) {
+                eb->request_submit = true;
+                submit_after_key = false;
+            }
+            if (env->editor_callback != NULL &&
+                env->editor_callback(IC_EDITOR_KEY, tty_editor_key(env->tty, c), env->editor_arg)) {
+                mem_free(eb->mem, pending_hint);
+                continue;
+            }
+
+            if (env->vi_mode_enabled && edit_vi_handle_key(env, eb, c)) {
+                mem_free(eb->mem, pending_hint);
+                continue;
+            }
+
+            bool request_submit = false;
+
+            if (c == KEY_CTRL_O) {
+                c = KEY_ENTER;
+            }
+
+            if (edit_key_resets_last_arg_state(env, c)) {
+                edit_reset_last_arg_state(eb);
+            }
+
+            // if the user tries to move into a hint with right-cursor or end, either
+            // materialize it or fall back to completion logic
+            if ((c == KEY_RIGHT || c == KEY_END) && had_hint) {
+                bool allow_force_completion = (c == KEY_END) || edit_pos_is_at_row_end(env, eb);
+                if (allow_force_completion) {
+                    if (pending_hint != NULL && editor_pos_is_at_end(eb) && !spell_hint) {
+                        // Apply the inline hint directly when already at the end of the input
+                        editor_start_modify(eb);
+                        ssize_t new_pos = sbuf_insert_at(eb->input, pending_hint, eb->pos);
+                        if (new_pos >= 0) {
+                            eb->pos = new_pos;
+                        }
+                        edit_refresh_hint(env, eb);
+                        mem_free(eb->mem, pending_hint);
+                        pending_hint = NULL;
+                        continue;
+                    }
+                    edit_generate_completions(env, eb, true);
+                    c = KEY_NONE;
+                }
+            }
+
+            if ((c < IC_KEY_EVENT_BASE || c >= IC_KEY_UNICODE_MAX) &&
+                key_binding_execute(env, eb, c)) {
+                mem_free(eb->mem, pending_hint);
+                continue;
+            }
+
+            if (edit_key_is_mouse_toggle_binding(env, c)) {
+                edit_toggle_mouse_reporting(env, eb);
+                mem_free(eb->mem, pending_hint);
+                continue;
+            }
+
+            bool terminal_selection = false;
+            if (edit_should_auto_suspend_mouse_reporting(env, eb, c, &terminal_selection)) {
+                edit_set_mouse_auto_suspended(env, eb, true, terminal_selection);
+                mem_free(eb->mem, pending_hint);
+                continue;
+            }
+
+            if (eb->mouse_reporting_enabled && KEY_NO_MODS(c) == KEY_EVENT_MOUSE_OTHER &&
+                (edit_activate_completion_auto_menu_on_click(env, eb) ||
+                 edit_handle_mouse_click(env, eb, pending_hint))) {
+                mem_free(eb->mem, pending_hint);
+                continue;
+            }
+
+            mem_free(eb->mem, pending_hint);
+
+            if (c == KEY_ENTER) {
+                edit_clear_history_preview(eb);
+                if (!recursive && !env->singleline_only && editor_pos_is_at_end(eb) &&
+                    eb->pos > 0 && sbuf_string(eb->input)[eb->pos - 1] == env->multiline_eol &&
+                    edit_pos_is_at_row_end(env, eb)) {
+                    // At the end of the buffer, start a new row after a line-continuation.
+                    // A continuation on an earlier line is already followed by content, so Enter
+                    // there submits the complete buffer instead of adding another continuation.
+                    edit_multiline_eol(env, eb);
+                } else if (!recursive && !env->singleline_only &&
+                           edit_pos_is_inside_auto_pair(env, eb)) {
+                    // Enter inside `{}`, `()`, or `[]` opens an indented block instead of
+                    // submitting.
+                    edit_insert_auto_indented_linefeed(env, eb);
+                } else {
+                    if (edit_expand_abbreviation_if_needed(env, eb, false)) {
+                        edit_refresh(env, eb);
+                    }
+                    request_submit = true;
+                }
+            } else if (c == KEY_CTRL_D) {
+                if (eb->pos == 0 && editor_pos_is_at_end(eb)) {
+                    break;  // ctrl+D on empty quits with CTRL+D token
+                }
+                edit_delete_char(env, eb);  // otherwise it is like delete
+            } else if (c == KEY_CTRL_C || c == KEY_EVENT_STOP || c == KEY_EVENT_INTERRUPT) {
+                edit_clear_history_preview(eb);
+                break;  // ctrl+C or STOP event quits with CTRL+C token
+            } else if (c == KEY_ESC) {
+                edit_clear_history_preview(eb);
+                if (eb->pos == 0 && editor_pos_is_at_end(eb)) {
+                    // Keep the prompt in place when ESC is pressed on an empty buffer.
+                    continue;
+                }
+                edit_delete_all(env, eb);  // otherwise delete the current input
+            } else if (c == KEY_BELL /* ^G */) {
+                if (!recursive) {
+                    edit_delete_all(env, eb);
+                }
+                break;
+            }
+
+            // Editing Operations
+            else {
+                switch (c) {
+                        // events
+                    case KEY_EVENT_AUTOTAB:
+                        edit_generate_completions(env, eb, true);
+                        break;
+                    case IC_KEY_PASTE_START:  // bracketed paste start marker
+                        eb->refresh_suppressed = true;
+                        eb->refresh_pending = false;
+                        eb->paste_known_prefix = 0;
+                        break;
+                    case IC_KEY_PASTE_END:  // bracketed paste end marker
+                        eb->refresh_suppressed = false;
+                        eb->paste_known_prefix = 0;
+                        if (eb->refresh_pending) {
+                            eb->refresh_pending = false;
+                            if (env->completion_auto_menu) {
+                                edit_refresh_hint(env, eb);
+                            } else {
+                                edit_refresh(env, eb);
+                            }
+                        }
+                        break;
+
+                    // completion, history, help, undo
+                    case KEY_TAB:
+                    case WITH_ALT('?'):
+                        edit_generate_completions(env, eb, false);
+                        break;
+                    case KEY_CTRL_R:
+                    case KEY_CTRL_S:
+                        edit_history_search_with_current_line(env, eb);
+                        break;
+                    case WITH_ALT('p'):
+                    case WITH_ALT('P'):
+                        edit_command_palette(env, eb);
+                        break;
+                    case KEY_CTRL_P:
+                        edit_history_prev(env, eb);
+                        break;
+                    case KEY_CTRL_N:
+                    case WITH_SHIFT(KEY_DOWN):
+                        edit_history_next(env, eb);
+                        break;
+                    case KEY_CTRL_L:
+                        edit_clear_screen(env, eb);
+                        break;
+                    case KEY_CTRL_Z:
+                    case WITH_CTRL('_'):
+                        edit_undo_restore(env, eb);
+                        break;
+                    case KEY_CTRL_Y:
+                        edit_redo_restore(env, eb);
+                        break;
+                    case KEY_F1:
+                        edit_show_help(env, eb);
+                        break;
+
+                    // navigation
+                    case KEY_LEFT:
+                    case KEY_CTRL_B:
+                        edit_cursor_left(env, eb);
+                        break;
+                    case KEY_RIGHT:
+                    case KEY_CTRL_F:
+                        if (!env->completion_auto_menu && eb->pos == sbuf_len(eb->input) &&
+                            edit_pos_is_at_row_end(env, eb)) {
+                            edit_generate_completions(env, eb, false);
+                        } else {
+                            edit_cursor_right(env, eb);
+                        }
+                        break;
+                    case KEY_UP:
+                        edit_cursor_row_up(env, eb);
+                        break;
+                    case WITH_SHIFT(KEY_UP):
+                        edit_history_prev_with_spell(env, eb);
+                        break;
+                    case KEY_DOWN:
+                        edit_cursor_row_down(env, eb);
+                        break;
+                    case KEY_HOME:
+                    case KEY_CTRL_A:
+                        edit_cursor_line_start(env, eb);
+                        break;
+                    case KEY_END:
+                    case KEY_CTRL_E:
+                        edit_cursor_line_end(env, eb);
+                        break;
+                    case KEY_CTRL_LEFT:
+                    case WITH_SHIFT(KEY_LEFT):
+                    case WITH_ALT('b'):
+                        edit_cursor_prev_word(env, eb);
+                        break;
+                    case KEY_CTRL_RIGHT:
+                    case WITH_SHIFT(KEY_RIGHT):
+                    case WITH_ALT('f'):
+                        if (!env->completion_auto_menu && eb->pos == sbuf_len(eb->input) &&
+                            edit_pos_is_at_row_end(env, eb)) {
+                            edit_generate_completions(env, eb, false);
+                        } else {
+                            edit_cursor_next_word(env, eb);
+                        }
+                        break;
+                    case KEY_CTRL_HOME:
+                    case WITH_SHIFT(KEY_HOME):
+                    case KEY_PAGEUP:
+                    case WITH_ALT('<'):
+                        edit_cursor_to_start(env, eb);
+                        break;
+                    case KEY_CTRL_END:
+                    case WITH_SHIFT(KEY_END):
+                    case KEY_PAGEDOWN:
+                    case WITH_ALT('>'):
+                        edit_cursor_to_end(env, eb);
+                        break;
+                    case WITH_ALT('m'):
+                        edit_cursor_match_brace(env, eb);
+                        break;
+
+                    // deletion
+                    case KEY_BACKSP:
+                        edit_backspace(env, eb);
+                        break;
+                    case KEY_DEL:
+                        edit_delete_char(env, eb);
+                        break;
+                    case WITH_ALT('d'):
+                        edit_delete_to_end_of_word(env, eb);
+                        break;
+                    case KEY_CTRL_W:
+                        edit_delete_to_start_of_ws_word(env, eb);
+                        break;
+                    case WITH_ALT(KEY_DEL):
+                    case WITH_ALT(KEY_BACKSP):
+                        edit_delete_to_start_of_word(env, eb);
+                        break;
+                    case KEY_CTRL_U:
+                        edit_delete_to_start_of_line(env, eb);
+                        break;
+                    case KEY_CTRL_K:
+                        edit_delete_to_end_of_line(env, eb);
+                        break;
+                    case KEY_CTRL_T:
+                        edit_swap_char(env, eb);
+                        break;
+                    case WITH_ALT('.'):
+                    case WITH_ALT('_'):
+                        edit_yank_last_arg(env, eb);
+                        break;
+
+                    // Editing
+                    case KEY_SHIFT_TAB:
+                    case KEY_LINEFEED:  // '\n' (ctrl+J, shift+enter)
+                        if (!env->singleline_only) {
+                            edit_insert_char(env, eb, '\n');
+                        }
+                        break;
+                    default: {
+                        char chr;
+                        unicode_t uchr;
+                        if (code_is_ascii_char(c, &chr)) {
+                            edit_insert_char(env, eb, chr);
+                        } else if (code_is_unicode(c, &uchr)) {
+                            edit_insert_unicode(env, eb, uchr);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (request_submit || eb->request_submit) {
+                if (!recursive && !edit_prepare_submission(env, eb)) {
+                    continue;
+                }
+                c = KEY_ENTER;
+                break;
+            }
+        }
+    } else {
+        if (!edit_should_submit_current_buffer(env, eb) && !env->singleline_only) {
+            initial_requests_submit = false;
+            edit_insert_auto_indented_linefeed(env, eb);
+            goto edit_loop_entry;
+        }
+        (void)edit_expand_abbreviation_if_needed(env, eb, false);
+        c = KEY_ENTER;
+    }
+    return c;
+}
 /* End edit/editline_loop.c */
 
 /* Begin edit/editline_api.c */
@@ -18996,6 +19206,17 @@ ic_public ic_vi_mode_t ic_get_vi_mode(void) {
     return env->current_editor->vi_mode;
 }
 
+ic_public bool ic_set_vi_mode(ic_vi_mode_t mode) {
+    ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->current_editor == NULL || !env->vi_mode_enabled ||
+        (mode != IC_VI_MODE_INSERT && mode != IC_VI_MODE_NORMAL)) {
+        return false;
+    }
+    edit_vi_reset_pending(env->current_editor);
+    edit_vi_set_mode(env, env->current_editor, mode);
+    return true;
+}
+
 ic_public bool ic_set_buffer(const char* buffer) {
     ic_env_t* env = ic_get_env();
     if (env == NULL || env->current_editor == NULL) {
@@ -19029,6 +19250,77 @@ ic_public const char* ic_get_buffer(void) {
 
     editor_t* eb = env->current_editor;
     return sbuf_string(eb->input);
+}
+
+ic_public bool ic_set_display_text(bool before, const char* text) {
+    ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->current_editor == NULL) {
+        return false;
+    }
+    editor_t* eb = env->current_editor;
+    char** slot = before ? &eb->display_prefix : &eb->display_suffix;
+    char* copy = NULL;
+    if (text != NULL && *text != 0) {
+        copy = mem_strdup(env->mem, text);
+        if (copy == NULL) {
+            return false;
+        }
+    }
+    mem_free(env->mem, *slot);
+    *slot = copy;
+    return true;
+}
+
+ic_public const char* ic_get_display_text(bool before) {
+    const ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->current_editor == NULL) {
+        return NULL;
+    }
+    return before ? env->current_editor->display_prefix : env->current_editor->display_suffix;
+}
+
+ic_public size_t ic_input_rows(void) {
+    const ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->current_editor == NULL) {
+        return 0;
+    }
+    return (size_t)env->current_editor->input_rows;
+}
+
+ic_public size_t ic_pending_input_count(void) {
+    const ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->current_editor == NULL) {
+        return 0;
+    }
+    return env->readline_terminal_suspended ? env->current_editor->pending_input
+                                            : tty_pending_bytes(env->tty);
+}
+
+ic_public bool ic_redraw_input(const char* message) {
+    ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->current_editor == NULL) {
+        return false;
+    }
+    editor_t* eb = env->current_editor;
+    stringbuf_t* saved = eb->status;
+    stringbuf_t* status = NULL;
+    if (message != NULL && *message != 0) {
+        status = sbuf_new(env->mem);
+        if (status == NULL || sbuf_append(status, message) != ic_strlen(message)) {
+            sbuf_free(status);
+            return false;
+        }
+        eb->status = status;
+    }
+    bool ok = true;
+    if (env->readline_terminal_suspended) {
+        ok = ic_resume_readline_terminal() && ic_suspend_readline_terminal();
+    } else {
+        edit_refresh(env, eb);
+    }
+    eb->status = saved;
+    sbuf_free(status);
+    return ok;
 }
 
 ic_public bool ic_execute_key_action(ic_key_action_t action) {
@@ -19081,6 +19373,8 @@ ic_public bool ic_suspend_readline_terminal(void) {
     }
 
     editor_t* eb = env->current_editor;
+    // Canonical mode can hide bytes until the next newline.
+    eb->pending_input = tty_pending_bytes(env->tty);
     env->suspended_mouse_reporting_enabled = eb->mouse_reporting_enabled;
     env->suspended_focus_reporting_enabled = eb->mouse_focus_reporting_enabled;
 
@@ -19150,6 +19444,54 @@ ic_public bool ic_request_submit(void) {
     editor_t* eb = env->current_editor;
     eb->request_submit = true;
     return true;
+}
+
+ic_public bool ic_request_interrupt(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->current_editor == NULL) {
+        return false;
+    }
+    editor_t* eb = env->current_editor;
+    eb->request_interrupt = true;
+    return true;
+}
+
+ic_public ic_readline_disposition_t ic_recursive_edit(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->current_editor == NULL || env->tty == NULL || env->term == NULL) {
+        return IC_READLINE_DISPOSITION_ERROR;
+    }
+    const bool suspended = env->readline_terminal_suspended;
+    if (suspended && !ic_resume_readline_terminal()) {
+        return IC_READLINE_DISPOSITION_ERROR;
+    }
+    editor_t* eb = env->current_editor;
+    const bool submit = eb->request_submit;
+    const bool interrupt = eb->request_interrupt;
+    const bool dispatch = eb->main_key_dispatch;
+    eb->request_submit = false;
+    eb->request_interrupt = false;
+    const code_t key = edit_read_keys(env, eb, false, true);
+    eb->main_key_dispatch = dispatch;
+    eb->request_submit = submit;
+    eb->request_interrupt = interrupt;
+    if (suspended) {
+        (void)ic_suspend_readline_terminal();
+    }
+    switch (key) {
+        case KEY_NONE:
+            return IC_READLINE_DISPOSITION_IDLE;
+        case KEY_CTRL_D:
+            return IC_READLINE_DISPOSITION_EOF;
+        case KEY_EVENT_STOP:
+            return IC_READLINE_DISPOSITION_STOP;
+        case KEY_CTRL_C:
+        case KEY_EVENT_INTERRUPT:
+        case KEY_BELL:
+            return IC_READLINE_DISPOSITION_INTERRUPT;
+        default:
+            return IC_READLINE_DISPOSITION_SUBMIT;
+    }
 }
 
 ic_public bool ic_current_loop_advance_with_prompt(const char* new_buffer,
@@ -19695,8 +20037,17 @@ struct history_store_s {
     ssize_t file_limit;       // Limit that the last writer recorded, or -1 when it is unknown.
 };
 
+typedef struct session_line_s {
+    struct session_line_s* next;
+    ssize_t newer;
+    char* command;
+    char* cwd;
+} session_line_t;
+
 struct history_s {
     const char* fname;
+    const char* file_parent;
+    struct stat parent_status;
     bool shared;  // Another program can hold an append descriptor across transactions.
     alloc_t* mem;
     bool allow_duplicates;
@@ -19706,11 +20057,13 @@ struct history_s {
     bool directory_subdirs;
     bool directory_parents;
     char* directory;
-    size_t directory_revision;
+    size_t view_revision;
     ssize_t max_entries;
     ssize_t file_max;   // Record limit of the file, or -1 for no limit.
     bool file_changed;  // Another program changed the file during a transaction.
     char* pending;      // This session's unfinished readline entry. Never persisted.
+    session_line_t* session_lines;
+    history_store_t* temporary_view;
     bool persistence_failed;
     history_store_t* disk_store;
     ssize_t disk_max_entries;
@@ -20320,7 +20673,19 @@ static void history_set_disk_store(history_t* h, history_store_t* store) {
     h->disk_allow_duplicates = h->allow_duplicates;
 }
 
+static bool history_parent_matches(const history_t* h) {
+    struct stat current;
+    const struct stat* saved = &h->parent_status;
+    return h->fname == NULL ||
+           (h->file_parent != NULL && stat(h->file_parent, &current) == 0 &&
+            current.st_dev == saved->st_dev && current.st_ino == saved->st_ino &&
+            current.st_uid == saved->st_uid && current.st_mode == saved->st_mode);
+}
+
 static bool history_refresh_disk_entries(history_t* h) {
+    if (!history_parent_matches(h)) {
+        return false;
+    }
     struct stat current;
     if (h->disk_store != NULL && h->disk_store->has_file_status &&
         h->disk_max_entries == h->max_entries && h->disk_allow_duplicates == h->allow_duplicates &&
@@ -20419,13 +20784,121 @@ static bool history_store_clone(history_t* h, const history_store_t* src,
     return true;
 }
 
+static void session_lines_free(history_t* h, session_line_t* line) {
+    while (line != NULL) {
+        session_line_t* next = line->next;
+        mem_free(h->mem, line->command);
+        mem_free(h->mem, line->cwd);
+        mem_free(h->mem, line);
+        line = next;
+    }
+}
+
+static void session_lines_advance(history_t* h) {
+    for (session_line_t** slot = &h->session_lines; *slot != NULL; slot = &(*slot)->next) {
+        session_line_t* line = *slot;
+        line->newer++;
+        if (h->max_entries >= 0 && line->newer >= h->max_entries) {
+            session_lines_free(h, line);
+            *slot = NULL;
+            break;
+        }
+    }
+}
+
+ic_private bool history_push_session(history_t* h, const char* entry, const char* cwd) {
+    if (h == NULL || history_is_disabled(h) || entry == NULL || *entry == 0) {
+        return false;
+    }
+    session_line_t* line = mem_zalloc_tp(h->mem, session_line_t);
+    if (line == NULL) {
+        return false;
+    }
+    line->command = mem_strdup(h->mem, entry);
+    line->cwd = mem_strdup(h->mem, cwd == NULL ? "" : cwd);
+    if (line->command == NULL || line->cwd == NULL) {
+        session_lines_free(h, line);
+        return false;
+    }
+    session_lines_advance(h);
+    line->next = h->session_lines;
+    h->session_lines = line;
+    h->view_revision++;
+    return true;
+}
+
+ic_private bool history_set_view(history_t* h, const char* const* entries, const char* cwd) {
+    if (h == NULL) {
+        return false;
+    }
+    history_store_t* view = NULL;
+    if (entries != NULL) {
+        view = history_store_new(h->mem);
+        if (view == NULL) {
+            return false;
+        }
+        for (; *entries != NULL; ++entries) {
+            history_entry_t entry = {0};
+            entry.command = history_arena_strdup(h->mem, &view->arena, *entries);
+            if (entry.command == NULL ||
+                !history_entry_set_metadata(h->mem, &view->arena, &entry, k_history_cwd_key,
+                                            cwd == NULL ? "" : cwd)) {
+                history_store_release(view);
+                return false;
+            }
+            history_entry_refresh_identity_hash(&entry);
+            if (!history_store_append(view, entry)) {
+                history_store_release(view);
+                return false;
+            }
+        }
+    }
+    history_store_release(h->temporary_view);
+    h->temporary_view = view;
+    h->view_revision++;
+    return true;
+}
+
+// Keep session lines out of the disk store even when the file needs a rewrite.
+static history_store_t* history_editor_store(history_t* h) {
+    if (h->temporary_view != NULL) {
+        return history_store_retain(h->temporary_view);
+    }
+    if (h->session_lines == NULL) {
+        return history_store_retain(h->disk_store);
+    }
+    history_store_t* store = NULL;
+    if (!history_store_clone(h, h->disk_store, &store)) {
+        return NULL;
+    }
+    for (const session_line_t* line = h->session_lines; line != NULL; line = line->next) {
+        history_entry_t entry = {0};
+        entry.command = history_arena_strdup(h->mem, &store->arena, line->command);
+        if (entry.command == NULL ||
+            !history_entry_set_metadata(h->mem, &store->arena, &entry, k_history_cwd_key,
+                                        line->cwd) ||
+            !history_store_reserve(store, store->count + 1)) {
+            history_store_release(store);
+            return NULL;
+        }
+        history_entry_refresh_identity_hash(&entry);
+        const ssize_t pos = store->count > line->newer ? store->count - line->newer : 0;
+        memmove(store->entries + pos + 1, store->entries + pos,
+                (size_t)(store->count - pos) * sizeof(entry));
+        store->entries[pos] = entry;
+        store->count++;
+    }
+    history_store_prune_to_max(h, store);
+    return store;
+}
+
 ic_private bool history_snapshot_load(history_t* h, history_snapshot_t* snap, bool dedup) {
     history_snapshot_free(h, snap);
     snap->dedup = dedup;
     snap->disabled = history_is_disabled(h);
     snap->max_entries = h->max_entries;
     snap->allow_duplicates = h->allow_duplicates;
-    snap->directory_revision = h->directory_revision;
+    snap->view_revision = h->view_revision;
     snap->had_pending = !history_is_disabled(h) && h->pending != NULL;
     snap->has_file_status = h->fname != NULL && stat(h->fname, &snap->file_status) == 0;
     if (history_is_disabled(h)) {
@@ -20437,13 +20910,17 @@ ic_private bool history_snapshot_load(history_t* h, history_snapshot_t* snap, bo
         return false;
     }
 
-    history_store_t* store = h->disk_store;
+    history_store_t* store = history_editor_store(h);
+    if (store == NULL && h->session_lines != NULL) {
+        return false;
+    }
     ssize_t* filtered = NULL;
     ssize_t filtered_count = 0;
 
     if (h->directory_aware && store != NULL && store->count > 0) {
         filtered = mem_malloc_tp_n(h->mem, ssize_t, store->count);
         if (filtered == NULL) {
+            history_store_release(store);
             return false;
         }
         for (ssize_t i = 0; i < store->count; ++i) {
@@ -20457,12 +20934,13 @@ ic_private bool history_snapshot_load(history_t* h, history_snapshot_t* snap, bo
     if (snap->had_pending) {
         pending_copy = mem_strdup(h->mem, h->pending);
         if (pending_copy == NULL) {
+            history_store_release(store);
             mem_free(h->mem, filtered);
             return false;
         }
     }
 
-    snap->store = history_store_retain(store);
+    snap->store = store;
     snap->entries = (store != NULL ? store->entries : NULL);
     snap->filtered_indices = filtered;
     snap->filtered_count = filtered_count;
@@ -20481,7 +20959,7 @@ ic_private bool history_snapshot_load(history_t* h, history_snapshot_t* snap, bo
 ic_private bool history_snapshot_is_current(const history_t* h, const history_snapshot_t* snap) {
     if (!snap->loaded || snap->max_entries != h->max_entries ||
         snap->disabled != history_is_disabled(h) || snap->allow_duplicates != h->allow_duplicates ||
-        snap->directory_revision != h->directory_revision) {
+        snap->view_revision != h->view_revision) {
         return false;
     }
     const bool has_pending = !history_is_disabled(h) && h->pending != NULL;
@@ -20646,7 +21124,7 @@ ic_private history_t* history_new(alloc_t* mem) {
     }
     h->mem = mem;
     h->auto_add = true;
-    h->fuzzy_case_sensitive = true;
+    h->fuzzy_case_sensitive = false;
     h->max_entries = IC_DEFAULT_HISTORY;
     h->file_max = IC_HISTORY_FILE_LIMIT_DEFAULT;
     return h;
@@ -20657,10 +21135,13 @@ ic_private void history_free(history_t* h) {
         return;
     }
     mem_free(h->mem, h->pending);
+    session_lines_free(h, h->session_lines);
     mem_free(h->mem, h->directory);
+    history_store_release(h->temporary_view);
     history_store_release(h->disk_store);
     h->disk_store = NULL;
     mem_free(h->mem, h->fname);
+    mem_free(h->mem, h->file_parent);
     h->fname = NULL;
     mem_free(h->mem, h);
 }
@@ -20691,7 +21172,7 @@ ic_private bool history_enable_directory(history_t* h, bool enable) {
     bool previous = h->directory_aware;
     if (previous != enable) {
         h->directory_aware = enable;
-        h->directory_revision++;
+        h->view_revision++;
     }
     return previous;
 }
@@ -20704,7 +21185,7 @@ ic_private bool history_enable_directory_subdirs(history_t* h, bool enable) {
     bool previous = h->directory_subdirs;
     if (previous != enable) {
         h->directory_subdirs = enable;
-        h->directory_revision++;
+        h->view_revision++;
     }
     return previous;
 }
@@ -20717,7 +21198,7 @@ ic_private bool history_enable_directory_parents(history_t* h, bool enable) {
     bool previous = h->directory_parents;
     if (previous != enable) {
         h->directory_parents = enable;
-        h->directory_revision++;
+        h->view_revision++;
     }
     return previous;
 }
@@ -20736,7 +21217,7 @@ ic_private bool history_set_directory(history_t* h, const char* directory) {
     char* copy = mem_strdup(h->mem, directory);
     mem_free(h->mem, h->directory);
     h->directory = copy;
-    h->directory_revision++;
+    h->view_revision++;
     return copy != NULL;
 }
 
@@ -21440,11 +21921,30 @@ static bool history_set_filename(history_t* h, const char* fname) {
     char* resolved = realpath(fname, NULL);
     h->fname = mem_strdup(h->mem, resolved == NULL ? fname : resolved);
     free(resolved);
-    return h->fname != NULL;
+    if (h->fname == NULL) {
+        return false;
+    }
+    const char* slash = strrchr(h->fname, '/');
+    h->file_parent =
+        (slash == NULL ? mem_strdup(h->mem, ".")
+                       : mem_strndup(h->mem, h->fname, slash == h->fname ? 1 : slash - h->fname));
+    // The file may not exist yet. On macOS, /tmp itself is a link.
+    if (h->file_parent == NULL || stat(h->file_parent, &h->parent_status) != 0 ||
+        !S_ISDIR(h->parent_status.st_mode)) {
+        mem_free(h->mem, h->fname);
+        h->fname = NULL;
+        return false;
+    }
+    return true;
 }
 
 ic_private void history_load_from(history_t* h, const char* fname, long max_entries) {
     history_load_file(h, fname, max_entries, false);
+}
+
+static const char* history_basename(const char* path) {
+    const char* slash = strrchr(path, '/');
+    return slash == NULL ? path : slash + 1;
 }
 
 ic_private void history_load_file(history_t* h, const char* fname, long max_entries, bool shared) {
@@ -21456,10 +21956,23 @@ ic_private void history_load_file(history_t* h, const char* fname, long max_entr
     h->persistence_failed = false;  // An earlier failure does not disable the new storage.
     // The caller can pass the path from ic_history_get_filename().
     const char* previous = h->fname;
+    const struct stat previous_parent = h->parent_status;
     h->fname = NULL;
+    mem_free(h->mem, h->file_parent);
+    h->file_parent = NULL;
 
     if (fname != NULL) {
         (void)history_set_filename(h, fname);
+    }
+    // The first write can make realpath resolve a previously relative name.
+    if (h->session_lines != NULL &&
+        (max_entries == 0 || previous == NULL || h->fname == NULL ||
+         previous_parent.st_dev != h->parent_status.st_dev ||
+         previous_parent.st_ino != h->parent_status.st_ino ||
+         strcmp(history_basename(previous), history_basename(h->fname)) != 0)) {
+        session_lines_free(h, h->session_lines);
+        h->session_lines = NULL;
+        h->view_revision++;
     }
     mem_free(h->mem, previous);
 
@@ -21989,7 +22502,7 @@ static bool history_read_file_to_buffer(history_store_t* store, const char* fnam
     *buf_out = NULL;
     *len_out = 0;
     // Open without blocking and check the opened file so a FIFO cannot hang the reader.
-    const int fd = open(fname, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    const int fd = open(fname, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         if (errno == ENOENT) {
             return true;
@@ -22297,6 +22810,10 @@ static void history_persistence_error(history_t* h) {
 // need no lock: opening the data file sees either complete committed snapshot.
 static int history_lock(history_t* h) {
     if (history_is_disabled(h) || h->fname == NULL) {
+        return -1;
+    }
+    if (!history_parent_matches(h)) {
+        history_persistence_error(h);
         return -1;
     }
     const size_t len = strlen(h->fname) + 6;
@@ -23111,6 +23628,9 @@ ic_private bool history_push_with_metadata(history_t* h, const char* entry,
                                                  attempts == IC_HISTORY_WRITE_ATTEMPTS - 1);
     } while (!ok && history_retry_transaction(h, &attempts));
     history_end_transaction(h, fd, ok);
+    if (ok) {
+        session_lines_advance(h);
+    }
     return ok;
 }
 
@@ -23179,6 +23699,9 @@ ic_private void history_remove_last(history_t* h) {
 }
 
 ic_private bool history_clear(history_t* h) {
+    session_lines_free(h, h->session_lines);
+    h->session_lines = NULL;
+    h->view_revision++;
     mem_free(h->mem, h->pending);
     h->pending = NULL;
     const int fd = history_begin_transaction(h);
@@ -23696,16 +24219,17 @@ static ic_env_t* ic_env_create(void) {
     env->show_scrollbars = true;                // input and menu scrollbars
     env->relative_line_numbers = false;         // absolute numbering by default
     env->highlight_current_line_number = true;  // highlight current line number by default
-    env->allow_line_numbers_with_continuation_prompt = false;  // keep legacy suppression by default
+    env->allow_line_numbers_with_continuation_prompt = true;  // keep line numbers with PS2
     env->replace_prompt_line_with_line_number = false;  // keep final prompt line visible by default
     (void)ic_env_apply_line_wrap_marker(env, NULL);     // default soft-wrap indicator
-    env->completion_preview_lines = 0;
-    env->completion_auto_menu = false;                  // keep automatic completion menus opt-in
-    env->completion_click_accept_enabled = false;       // keep click-to-accept off by default
-    env->menu_highlight_mode = IC_MENU_HIGHLIGHT_NONE;  // keep menu items unhighlighted by default
-    env->no_hint = false;                               // hint (inverted: false = enabled)
-    env->complete_autotab = false;                      // auto tab (disabled by default)
-    env->no_help = false;                               // inline help (inverted: false = enabled)
+    env->word_wrap = true;
+    env->completion_preview_lines = 1;
+    env->completion_auto_menu = false;                    // keep automatic completion menus opt-in
+    env->completion_click_accept_enabled = false;         // keep click-to-accept off by default
+    env->menu_highlight_mode = IC_MENU_HIGHLIGHT_SINGLE;  // highlight the selected menu item
+    env->no_hint = false;                                 // hint (inverted: false = enabled)
+    env->complete_autotab = false;                        // auto tab (disabled by default)
+    env->no_help = false;                                 // inline help (inverted: false = enabled)
     env->no_multiline_indent = false;            // multiline indent (inverted: false = enabled)
     env->singleline_only = false;                // multiline (inverted: false = enabled)
     env->retain_multiline_continuation = false;  // remove "\\" when Enter continues by default
@@ -23715,7 +24239,7 @@ static ic_env_t* ic_env_create(void) {
     env->multiline_bottom_line_count = 3;      // row margin around the cursor or menu selection
     env->completion_menu_max_line_count = 15;  // visible content rows before scrolling
     env->history_menu_max_line_count = 15;
-    env->history_preview_lines = 0;
+    env->history_preview_lines = 1;
     env->history_tag_expansion = true;
     env->command_palette_max_line_count = 15;
     env->custom_menu_max_line_count = 15;
@@ -25066,7 +25590,7 @@ ic_public bool ic_enable_history_duplicates(bool enable) {
 ic_public bool ic_enable_history_fuzzy_case_sensitive(bool enable) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
-        return true;
+        return false;
     }
     return history_set_fuzzy_case_sensitive(env->history, enable);
 }
@@ -25074,7 +25598,7 @@ ic_public bool ic_enable_history_fuzzy_case_sensitive(bool enable) {
 ic_public bool ic_history_fuzzy_search_is_case_sensitive(void) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
-        return true;
+        return false;
     }
     return history_is_fuzzy_case_sensitive(env->history);
 }
@@ -25082,7 +25606,7 @@ ic_public bool ic_history_fuzzy_search_is_case_sensitive(void) {
 ic_public size_t ic_set_history_preview_lines(size_t lines) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
-        return 0;
+        return 1;
     }
     const size_t previous = env->history_preview_lines;
     env->history_preview_lines = lines;
@@ -25091,7 +25615,7 @@ ic_public size_t ic_set_history_preview_lines(size_t lines) {
 
 ic_public size_t ic_get_history_preview_lines(void) {
     const ic_env_t* env = ic_get_env();
-    return (env == NULL ? 0 : env->history_preview_lines);
+    return (env == NULL ? 1 : env->history_preview_lines);
 }
 
 ic_public bool ic_enable_history_preview(bool enable) {
@@ -25290,6 +25814,16 @@ ic_public void ic_history_add_with_metadata(const char* entry,
     (void)history_push_with_metadata(env->history, entry, metadata, metadata_count);
 }
 
+ic_public bool ic_history_add_session(const char* entry, const char* cwd) {
+    ic_env_t* env = ic_get_env();
+    return env != NULL && history_push_session(env->history, entry, cwd);
+}
+
+ic_public bool ic_history_set_view(const char* const* entries, const char* cwd) {
+    ic_env_t* env = ic_get_env();
+    return env != NULL && history_set_view(env->history, entries, cwd);
+}
+
 ic_public void ic_history_add(const char* entry) {
     ic_history_add_with_metadata(entry, NULL, 0);
 }
@@ -25339,7 +25873,7 @@ ic_public bool ic_auto_tab_is_enabled(void) {
 ic_public size_t ic_set_completion_preview_lines(size_t lines) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
-        return 0;
+        return 1;
     }
     const size_t previous = env->completion_preview_lines;
     env->completion_preview_lines = lines;
@@ -25348,7 +25882,7 @@ ic_public size_t ic_set_completion_preview_lines(size_t lines) {
 
 ic_public size_t ic_get_completion_preview_lines(void) {
     const ic_env_t* env = ic_get_env();
-    return (env == NULL ? 0 : env->completion_preview_lines);
+    return (env == NULL ? 1 : env->completion_preview_lines);
 }
 
 ic_public bool ic_enable_completion_preview(bool enable) {
@@ -25396,7 +25930,7 @@ ic_public bool ic_completion_click_accept_is_enabled(void) {
 ic_public ic_menu_highlight_mode_t ic_set_menu_highlight_mode(ic_menu_highlight_mode_t mode) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
-        return IC_MENU_HIGHLIGHT_NONE;
+        return IC_MENU_HIGHLIGHT_SINGLE;
     }
 
     ic_menu_highlight_mode_t prev = env->menu_highlight_mode;
@@ -25408,7 +25942,7 @@ ic_public ic_menu_highlight_mode_t ic_set_menu_highlight_mode(ic_menu_highlight_
             env->menu_highlight_mode = mode;
             break;
         default:
-            env->menu_highlight_mode = IC_MENU_HIGHLIGHT_NONE;
+            env->menu_highlight_mode = IC_MENU_HIGHLIGHT_SINGLE;
             break;
     }
     return prev;
@@ -25417,7 +25951,7 @@ ic_public ic_menu_highlight_mode_t ic_set_menu_highlight_mode(ic_menu_highlight_
 ic_public ic_menu_highlight_mode_t ic_get_menu_highlight_mode(void) {
     ic_env_t* env = ic_get_env();
     if (env == NULL) {
-        return IC_MENU_HIGHLIGHT_NONE;
+        return IC_MENU_HIGHLIGHT_SINGLE;
     }
     return env->menu_highlight_mode;
 }
@@ -25673,7 +26207,7 @@ ic_public bool ic_enable_word_wrap(bool enable) {
 
 ic_public bool ic_word_wrap_is_enabled(void) {
     const ic_env_t* env = ic_get_env_if_initialized();
-    return env != NULL && env->word_wrap;
+    return (env == NULL ? true : env->word_wrap);
 }
 
 ic_public bool ic_set_line_wrap_marker(const char* marker) {
@@ -26212,6 +26746,25 @@ ic_public void ic_set_default_highlighter(ic_highlight_fun_t* highlighter, void*
     }
     env->highlighter = highlighter;
     env->highlighter_arg = arg;
+}
+
+ic_public bool ic_monitor_fd(int fd, bool enabled) {
+    ic_env_t* env = ic_get_env();
+    return env != NULL && tty_monitor_fd(env->tty, fd, enabled);
+}
+
+ic_public int ic_take_ready_fd(short* events) {
+    ic_env_t* env = ic_get_env();
+    return env == NULL ? -1 : tty_take_ready_fd(env->tty, events);
+}
+
+ic_public void ic_set_editor_callback(ic_editor_fun_t* callback, void* arg) {
+    ic_env_t* env = ic_get_env();
+    if (env != NULL) {
+        tty_capture_keys(env->tty, callback != NULL);
+        env->editor_callback = callback;
+        env->editor_arg = arg;
+    }
 }
 
 ic_public void ic_set_unhandled_key_handler(ic_unhandled_key_fun_t* callback, void* arg) {
@@ -27014,6 +27567,21 @@ ic_public bool ic_push_raw_input(const uint8_t* data, size_t length) {
     return tty_replay_typeahead(env->tty, data, length);
 }
 
+ic_public bool ic_prepend_raw_input(const uint8_t* data, size_t length) {
+    const ic_env_t* env = ic_get_env();
+    return length == 0 || (env != NULL && tty_prepend_input(env->tty, data, length));
+}
+
+ic_public size_t ic_prepended_input_count(void) {
+    const ic_env_t* env = ic_get_env_if_initialized();
+    return env == NULL ? 0 : tty_prepended_count(env->tty);
+}
+
+ic_public const char* ic_key_bytes(size_t* length) {
+    const ic_env_t* env = ic_get_env();
+    return length == NULL ? NULL : tty_key_bytes(env == NULL ? NULL : env->tty, length);
+}
+
 ic_public bool ic_read_next_key_timeout(long timeout_ms, ic_keycode_t* out_key) {
     *out_key = IC_KEY_NONE;
     ic_env_t* env = ic_get_env();
@@ -27021,6 +27589,22 @@ ic_public bool ic_read_next_key_timeout(long timeout_ms, ic_keycode_t* out_key) 
         return false;
     }
     return tty_read_timeout(env->tty, timeout_ms, out_key);
+}
+
+ic_public bool ic_read_continuation_byte(long timeout_ms, uint8_t* out_byte) {
+    const ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->tty == NULL || out_byte == NULL) {
+        return false;
+    }
+    const bool suspended = env->readline_terminal_suspended;
+    if (suspended && !ic_resume_readline_terminal()) {
+        return false;
+    }
+    const bool read = tty_readc_noblock(env->tty, out_byte, timeout_ms);
+    if (suspended) {
+        (void)ic_suspend_readline_terminal();
+    }
+    return read;
 }
 
 ic_public void ic_term_done(void) {
@@ -27810,9 +28394,12 @@ ic_private ssize_t str_caret_unit(const char* s, ssize_t* width) {
     } else if (c >= 0xA0) {
         unicode_codepoint_t codepoint = 0;
         ssize_t bytes_read = 0;
-        if (!unicode_decode_utf8((const uint8_t*)s, end - s, &codepoint, &bytes_read)) {
+        if (!unicode_decode_utf8((const uint8_t*)s, end - s, &codepoint, &bytes_read) ||
+            !unicode_is_valid_codepoint(codepoint)) {
             unit = 1;
             glyph = 4;
+        } else if ((glyph = unicode_bidi_glyph(codepoint, NULL)) != 0) {
+            unit = bytes_read;
         }
     }
     if (width != NULL) {
@@ -27821,11 +28408,17 @@ ic_private ssize_t str_caret_unit(const char* s, ssize_t* width) {
     return unit;
 }
 
-ic_private ssize_t str_caret_glyph(const char* s, char out[5]) {
+ic_private ssize_t str_caret_glyph(const char* s, char out[8]) {
     ssize_t width = 0;
     const ssize_t unit = str_caret_unit(s, &width);
     if (unit == 0) {
         return 0;
+    }
+    if (width == 8) {
+        unicode_codepoint_t codepoint = 0;
+        ssize_t bytes_read = 0;
+        (void)unicode_decode_utf8((const uint8_t*)s, unit, &codepoint, &bytes_read);
+        return unicode_bidi_glyph(codepoint, out);
     }
     if (width == 2) {
         out[0] = '^';
@@ -28647,13 +29240,22 @@ ic_private ssize_t sbuf_append_n(stringbuf_t* sbuf, const char* s, ssize_t n) {
 }
 
 ic_private bool sbuf_append_bytes(stringbuf_t* sbuf, const uint8_t* data, size_t length) {
+    return sbuf_insert_bytes(sbuf, data, length, sbuf_len(sbuf));
+}
+
+ic_private bool sbuf_insert_bytes(stringbuf_t* sbuf, const uint8_t* data, size_t length,
+                                  ssize_t pos) {
     if (length == 0) {
         return true;
     }
-    if (data == NULL || length > SIZE_MAX / 2 || !sbuf_ensure_extra(sbuf, (ssize_t)length)) {
+    if (pos < 0 || pos > sbuf->count || data == NULL || length > SIZE_MAX / 2 ||
+        !sbuf_ensure_extra(sbuf, (ssize_t)length)) {
         return false;
     }
-    ic_memcpy(sbuf->buf + sbuf->count, data, (ssize_t)length);
+    if (pos < sbuf->count) {
+        ic_memmove(sbuf->buf + pos + length, sbuf->buf + pos, sbuf->count - pos);
+    }
+    ic_memcpy(sbuf->buf + pos, data, (ssize_t)length);
     sbuf->count += (ssize_t)length;
     sbuf->buf[sbuf->count] = 0;
     return true;
@@ -30370,12 +30972,17 @@ struct tty_s {
     ssize_t cpush_count;
     stringbuf_t* typeahead_replay;
     ssize_t typeahead_replay_pos;
+    size_t prepended_count;
     bool typeahead_capture_mode;
     bool typeahead_crlf_swapped;
     long esc_initial_timeout;
     unsigned long key_serial;  // counts the codes that tty_read_timeout returned
 
     long esc_timeout;
+    stringbuf_t* key_bytes;
+    bool reading_key;
+    bool key_from_queue;
+    bool defer_prepend;
     struct termios orig_ios;
     struct termios raw_ios;
     struct termios typeahead_ios;
@@ -30388,6 +30995,9 @@ struct tty_s {
     volatile sig_atomic_t redraw_request;
     bool paste_cr_pending;
     bool focus_lost;  // the last focus report was focus-out
+    struct pollfd* watch;
+    nfds_t watch_count;
+    struct pollfd ready;
 };
 
 static bool tty_setup_wakeup_channel(tty_t* tty) {
@@ -30542,8 +31152,29 @@ static bool tty_code_pending(const tty_t* tty);
 
 static bool tty_read_timeout_code(tty_t* tty, long timeout_ms, code_t* code);
 
+ic_private void tty_capture_keys(tty_t* tty, bool enable) {
+    if (tty != NULL && enable && tty->key_bytes == NULL) {
+        tty->key_bytes = sbuf_new(tty->mem);
+    } else if (tty != NULL && !enable && tty->key_bytes != NULL) {
+        sbuf_free(tty->key_bytes);
+        tty->key_bytes = NULL;
+    }
+}
+
+ic_private const char* tty_key_bytes(const tty_t* tty, size_t* length) {
+    if (tty == NULL || tty->key_bytes == NULL) {
+        *length = 0;
+        return NULL;
+    }
+    *length = to_size_t(sbuf_len(tty->key_bytes));
+    return sbuf_string(tty->key_bytes);
+}
+
 ic_private bool tty_read_timeout(tty_t* tty, long timeout_ms, code_t* code) {
+    tty->reading_key = tty->key_bytes != NULL;
+    tty->key_from_queue = false;
     const bool read = tty_read_timeout_code(tty, timeout_ms, code);
+    tty->reading_key = false;
     if (read) {
         tty->key_serial++;
         // A key proves focus even when the terminal lost a focus-in report. Mouse events do
@@ -30564,6 +31195,19 @@ ic_private bool tty_take_redraw_request(tty_t* tty) {
     return false;
 }
 
+ic_private code_t tty_editor_key(const tty_t* tty, code_t key) {
+    if (tty == NULL || tty->key_from_queue || tty->paste_mode) {
+        return key;
+    }
+    // Raw mode disables ISIG. Preserve the terminal interrupt binding for editor callbacks.
+    const cc_t intr = tty->orig_ios.c_cc[VINTR];
+    // glibc defines _POSIX_VDISABLE in a private header that <unistd.h> includes.
+    // NOLINTNEXTLINE(misc-include-cleaner)
+    return (tty->orig_ios.c_lflag & ISIG) != 0 && intr != _POSIX_VDISABLE && key == intr
+               ? KEY_EVENT_INTERRUPT
+               : key;
+}
+
 ic_private unsigned long tty_key_serial(const tty_t* tty) {
     return tty->key_serial;
 }
@@ -30571,6 +31215,9 @@ ic_private unsigned long tty_key_serial(const tty_t* tty) {
 static bool tty_read_timeout_code(tty_t* tty, long timeout_ms, code_t* code) {
     while (true) {
         tty_clear_last_mouse_event(tty);
+        if (tty->reading_key) {
+            sbuf_clear(tty->key_bytes);
+        }
 
         if (!tty->paste_mode && tty->readline_event != 0) {
             tty->readline_event = 0;
@@ -30849,27 +31496,29 @@ ic_private bool tty_cpop(tty_t* tty, uint8_t* c) {
 }
 
 static bool tty_typeahead_replay_pop(tty_t* tty, uint8_t* c) {
-    if (tty == NULL || c == NULL || tty->typeahead_replay == NULL) {
+    if (tty == NULL || c == NULL || tty->typeahead_replay == NULL || tty->defer_prepend) {
         return false;
     }
 
     const ssize_t len = sbuf_len(tty->typeahead_replay);
     if (tty->typeahead_replay_pos < 0 || tty->typeahead_replay_pos >= len) {
-        sbuf_clear(tty->typeahead_replay);
-        tty->typeahead_replay_pos = 0;
+        tty_clear_typeahead_replay(tty);
         return false;
     }
 
     *c = (uint8_t)sbuf_char_at(tty->typeahead_replay, tty->typeahead_replay_pos);
     tty->typeahead_replay_pos++;
+    if (tty->prepended_count > 0) {
+        tty->key_from_queue = true;
+        tty->prepended_count--;
+    }
     if (tty->typeahead_replay_pos >= len) {
-        sbuf_clear(tty->typeahead_replay);
-        tty->typeahead_replay_pos = 0;
+        tty_clear_typeahead_replay(tty);
     }
     return true;
 }
 
-ic_private bool tty_replay_typeahead(tty_t* tty, const uint8_t* data, size_t length) {
+static bool tty_queue_input(tty_t* tty, const uint8_t* data, size_t length, bool prepend) {
     if (tty == NULL || tty->typeahead_replay == NULL || (data == NULL && length > 0)) {
         return false;
     }
@@ -30881,7 +31530,32 @@ ic_private bool tty_replay_typeahead(tty_t* tty, const uint8_t* data, size_t len
         sbuf_delete_from_to(tty->typeahead_replay, 0, tty->typeahead_replay_pos);
         tty->typeahead_replay_pos = 0;
     }
-    return sbuf_append_bytes(tty->typeahead_replay, data, length);
+    if (!prepend) {
+        return sbuf_append_bytes(tty->typeahead_replay, data, length);
+    }
+    if (!sbuf_insert_bytes(tty->typeahead_replay, data, length, 0)) {
+        return false;
+    }
+    tty->prepended_count += length;
+    return true;
+}
+
+ic_private bool tty_replay_typeahead(tty_t* tty, const uint8_t* data, size_t length) {
+    return tty_queue_input(tty, data, length, false);
+}
+
+ic_private bool tty_prepend_input(tty_t* tty, const uint8_t* data, size_t length) {
+    return tty_queue_input(tty, data, length, true);
+}
+
+ic_private void tty_defer_prepended_input(tty_t* tty) {
+    if (tty != NULL && tty->prepended_count > 0) {
+        tty->defer_prepend = true;
+    }
+}
+
+ic_private size_t tty_prepended_count(const tty_t* tty) {
+    return tty == NULL ? 0 : tty->prepended_count;
 }
 
 ic_private bool tty_discard_pushback(tty_t* tty) {
@@ -30902,6 +31576,8 @@ ic_private void tty_clear_typeahead_replay(tty_t* tty) {
     }
     sbuf_clear(tty->typeahead_replay);
     tty->typeahead_replay_pos = 0;
+    tty->prepended_count = 0;
+    tty->defer_prepend = false;
 }
 
 ic_private ssize_t tty_typeahead_replay_count(const tty_t* tty) {
@@ -30912,23 +31588,16 @@ ic_private ssize_t tty_typeahead_replay_count(const tty_t* tty) {
     return (remaining > 0 ? remaining : 0);
 }
 
-static void tty_cpush(tty_t* tty, const char* s) {
-    ssize_t len = ic_strlen(s);
-    if (tty->cpush_count + len > TTY_CPUSH_MAX) {
-        debug_msg("tty: cpush buffer full! (pushing %s)\n", s);
+ic_private void tty_cpush_char(tty_t* tty, uint8_t c) {
+    if (tty->cpush_count >= TTY_CPUSH_MAX) {
+        debug_msg("tty: cpush buffer full!\n");
         return;
     }
-    for (ssize_t i = 0; i < len; i++) {
-        tty->cpushbuf[tty->cpush_count + i] = (uint8_t)s[len - i - 1];
+    if (tty->reading_key && sbuf_len(tty->key_bytes) > 0) {
+        const ssize_t n = sbuf_len(tty->key_bytes);
+        sbuf_delete_from_to(tty->key_bytes, n - 1, n);
     }
-    tty->cpush_count += len;
-}
-
-ic_private void tty_cpush_char(tty_t* tty, uint8_t c) {
-    uint8_t buf[2];
-    buf[0] = c;
-    buf[1] = 0;
-    tty_cpush(tty, (const char*)buf);
+    tty->cpushbuf[tty->cpush_count++] = c;
 }
 
 static bool tty_init_raw(tty_t* tty);
@@ -30978,6 +31647,10 @@ ic_private void tty_free(tty_t* tty) {
     tty_end_raw(tty);
     tty_done_raw(tty);
     tty_close_wakeup_channel(tty);
+    mem_free(tty->mem, tty->watch);
+    if (tty->key_bytes != NULL) {
+        sbuf_free(tty->key_bytes);
+    }
     sbuf_free(tty->typeahead_replay);
     mem_free(tty->mem, tty);
 }
@@ -31000,14 +31673,22 @@ ic_private bool tty_input_pending(const tty_t* tty) {
     if (tty == NULL) {
         return false;
     }
-    if (tty_code_pending(tty) || tty->cpush_count > 0 || tty_typeahead_replay_count(tty) > 0) {
+    if (tty_code_pending(tty) || tty->cpush_count > 0 ||
+        (!tty->defer_prepend && tty_typeahead_replay_count(tty) > 0)) {
         return true;
     }
-    int navail = 0;
-    if (ioctl(tty->fd_in, FIONREAD, &navail) == 0) {
-        return (navail > 0);
+    return tty_pending_bytes(tty) > 0;
+}
+
+ic_private size_t tty_pending_bytes(const tty_t* tty) {
+    if (tty == NULL) {
+        return 0;
     }
-    return false;
+    int navail = 0;
+    const size_t read_ahead = (size_t)tty_typeahead_replay_count(tty) - tty->prepended_count;
+    const size_t input =
+        ioctl(tty->fd_in, FIONREAD, &navail) == 0 && navail > 0 ? (size_t)navail : 0;
+    return input + read_ahead + (size_t)tty->cpush_count;
 }
 
 ic_private bool tty_capture_pending_raw(tty_t* tty, stringbuf_t* out) {
@@ -31138,6 +31819,7 @@ static bool tty_read_from_fd(tty_t* tty, uint8_t* c) {
         *c = 0;
         ssize_t nread = read(tty->fd_in, (char*)c, 1);
         if (nread == 1) {
+            tty->defer_prepend = false;
             tty->lost_terminal = false;
             return true;
         }
@@ -31167,36 +31849,98 @@ static bool tty_read_from_fd(tty_t* tty, uint8_t* c) {
     }
 }
 
+ic_private bool tty_monitor_fd(tty_t* tty, int fd, bool enabled) {
+    if (tty == NULL || fd < 0) {
+        return false;
+    }
+    for (nfds_t i = 0; i < tty->watch_count; ++i) {
+        if (tty->watch[i + 2].fd != fd) {
+            continue;
+        }
+        if (!enabled) {
+            if (tty->ready.fd == fd) {
+                tty->ready.revents = 0;
+            }
+            --tty->watch_count;
+            memmove(&tty->watch[i + 2], &tty->watch[i + 3],
+                    sizeof(struct pollfd) * (tty->watch_count - i));
+        }
+        return true;
+    }
+    if (!enabled) {
+        return true;
+    }
+    // Reserve the first two entries for the terminal and its wake pipe.
+    const ssize_t count = (ssize_t)tty->watch_count + 3;
+    if (count <= 0 || count > SSIZE_MAX / ssizeof(struct pollfd)) {
+        return false;
+    }
+    struct pollfd* next = mem_realloc_tp(tty->mem, struct pollfd, tty->watch, count);
+    if (next == NULL) {
+        return false;
+    }
+    tty->watch = next;
+    tty->watch[tty->watch_count++ + 2] = (struct pollfd){fd, POLLIN, 0};
+    return true;
+}
+
+ic_private int tty_take_ready_fd(tty_t* tty, short* events) {
+    if (tty == NULL || tty->ready.revents == 0) {
+        return -1;
+    }
+    if (events != NULL) {
+        *events = tty->ready.revents;
+    }
+    tty->ready.revents = 0;
+    return tty->ready.fd;
+}
+
 typedef enum {
     TTY_EVENT_ERROR = -1,
     TTY_EVENT_INPUT = 1,
     TTY_EVENT_WAKE = 2,
 } tty_event_t;
 
-static tty_event_t tty_wait_for_tty_event(tty_t* tty) {
+static tty_event_t tty_wait_for_tty_event(tty_t* tty, int timeout_ms) {
     while (true) {
-        // poll, unlike select, has no FD_SETSIZE limit on descriptor numbers.
-        // A queued wakeup must not split escape sequences or terminal replies.
-        // Their timed reads also reach this blocking path when input is ready.
-        const bool have_wakeup = tty->wake_pipe_initialized && tty->readline_wakeup_enabled != 0;
-        struct pollfd fds[2] = {{tty->fd_in, POLLIN, 0},
-                                {have_wakeup ? tty->wake_pipe[0] : -1, POLLIN, 0}};
+        // The editor can run handlers between keys, never inside a multi-byte key or a paste.
+        const bool waking = tty->readline_wakeup_enabled != 0;
+        const bool have_wakeup = tty->wake_pipe_initialized && waking;
+        const nfds_t count =
+            waking && !tty->paste_mode && tty->ready.revents == 0 ? tty->watch_count : 0;
+        struct pollfd local[2];
+        struct pollfd* fds = count == 0 ? local : tty->watch;
+        fds[0] = (struct pollfd){tty->fd_in, POLLIN, 0};
+        fds[1] = (struct pollfd){have_wakeup ? tty->wake_pipe[0] : -1, POLLIN, 0};
 
-        int ready = poll(fds, 2, -1);
-        if (ready < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return TTY_EVENT_ERROR;
+        const int ready = poll(fds, count + 2, timeout_ms);
+        if (ready < 0 && errno == EINTR && timeout_ms < 0) {
+            continue;
         }
-
+        if (ready <= 0) {
+            return ready < 0 ? TTY_EVENT_ERROR : TTY_EVENT_WAKE;
+        }
         if (have_wakeup && (fds[1].revents & (POLLIN | POLLHUP)) != 0) {
             tty_drain_wakeup_pipe(tty);
             return TTY_EVENT_WAKE;
         }
-
         if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
             return TTY_EVENT_INPUT;
+        }
+        for (nfds_t i = 2; i < count + 2; ++i) {
+            if (fds[i].revents != 0) {
+                // Let other ready handlers run even if this one leaves its input unread.
+                tty->ready = fds[i];
+                if (i < count + 1) {
+                    memmove(&fds[i], &fds[i + 1], sizeof(*fds) * (count + 1 - i));
+                    fds[count + 1] = tty->ready;
+                }
+                tty->readline_event = 1;
+                return TTY_EVENT_WAKE;
+            }
+        }
+        if ((fds[0].revents & POLLNVAL) != 0) {
+            return TTY_EVENT_ERROR;
         }
     }
 }
@@ -31210,7 +31954,7 @@ static bool tty_readc_blocking(tty_t* tty, uint8_t* c) {
     }
 
     while (true) {
-        tty_event_t event = tty_wait_for_tty_event(tty);
+        tty_event_t event = tty_wait_for_tty_event(tty, -1);
         if (event == TTY_EVENT_ERROR) {
             tty->lost_terminal = true;
             return false;
@@ -31225,7 +31969,19 @@ static bool tty_readc_blocking(tty_t* tty, uint8_t* c) {
     }
 }
 
+static bool tty_read_byte(tty_t* tty, uint8_t* c, long timeout_ms);
+
 ic_private bool tty_readc_noblock(tty_t* tty, uint8_t* c, long timeout_ms) {
+    if (!tty_read_byte(tty, c, timeout_ms)) {
+        return false;
+    }
+    if (tty->reading_key) {
+        (void)sbuf_append_bytes(tty->key_bytes, c, 1);
+    }
+    return true;
+}
+
+static bool tty_read_byte(tty_t* tty, uint8_t* c, long timeout_ms) {
     if (tty_cpop(tty, c)) {
         return true;
     }
@@ -31248,19 +32004,9 @@ ic_private bool tty_readc_noblock(tty_t* tty, uint8_t* c, long timeout_ms) {
         }
     }
 
-    const bool allow_wakeup = (tty->wake_pipe_initialized && tty->readline_wakeup_enabled != 0);
-    struct pollfd fds[2] = {{tty->fd_in, POLLIN, 0},
-                            {allow_wakeup ? tty->wake_pipe[0] : -1, POLLIN, 0}};
     const int poll_timeout =
         (timeout_ms > 0 ? (int)(timeout_ms > INT_MAX ? INT_MAX : timeout_ms) : 0);
-    if (poll(fds, 2, poll_timeout) > 0) {
-        if (allow_wakeup && (fds[1].revents & (POLLIN | POLLHUP)) != 0) {
-            tty_drain_wakeup_pipe(tty);
-            return false;
-        }
-        return tty_readc_blocking(tty, c);
-    }
-    return false;
+    return tty_wait_for_tty_event(tty, poll_timeout) == TTY_EVENT_INPUT && tty_read_from_fd(tty, c);
 }
 
 static tty_t* volatile sig_tty;  // read by signal handlers
@@ -31714,10 +32460,6 @@ static code_t esc_decode_vt(uint32_t vt_code) {
             return KEY_HOME;
         case 8:
             return KEY_END;
-        case 200:
-            return IC_KEY_PASTE_START;  // Bracketed paste start
-        case 201:
-            return IC_KEY_PASTE_END;  // Bracketed paste end
         default:
             if (vt_code >= 10 && vt_code <= 15) {
                 return KEY_F(1 + (vt_code - 10));
@@ -31938,26 +32680,6 @@ static code_t esc_decode_mouse_event(tty_t* tty, uint32_t mouse_code, uint32_t m
     return code;
 }
 
-static bool tty_read_csi_num(tty_t* tty, uint8_t* ppeek, uint32_t* num, long esc_timeout) {
-    *num = 1;  // default
-    ssize_t count = 0;
-    uint32_t i = 0;
-    while (*ppeek >= '0' && *ppeek <= '9' && count < 16) {
-        uint8_t digit = *ppeek - '0';
-        count++;
-        i = 10 * i + digit;
-        if (!tty_readc_noblock(tty, ppeek, esc_timeout)) {
-            *num = i;
-            *ppeek = 0;
-            return false;
-        }
-    }
-    if (count > 0) {
-        *num = i;
-    }
-    return true;
-}
-
 static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, long esc_timeout) {
     // CSI starts with 0x9b (c1=='[') | ESC [ (c1=='[') | ESC [Oo?] (c1 == 'O')
     // /* = SS3 */
@@ -31965,7 +32687,8 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
     // check for extra starter '[' (Linux sends ESC [ [ 15 ~  for F5 for
     // example). ESC [ O is a complete focus-out report, so 'O' is not a starter:
     // reading past it would consume the next key.
-    if (c1 == '[' && peek == '[') {
+    const bool extra_starter = (c1 == '[' && peek == '[');
+    if (extra_starter) {
         uint8_t cx = peek;
         if (tty_readc_noblock(tty, &peek, esc_timeout)) {
             c1 = cx;
@@ -32002,35 +32725,58 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
         }
     }
 
-    // up to 2 parameters that default to 1
-    uint32_t num1 = 1;
-    uint32_t num2 = 1;
-    uint32_t num3 = 1;
+    // Consume all parameters, even after an invalid digit or field.
+    uint32_t params[3] = {1, 1, 1};
+    size_t field = 0;
+    unsigned digits = 0;
+    bool valid = true;
     const long esc_recovery_timeout = (esc_timeout < 100 ? 100 : esc_timeout);
-    if (!tty_read_csi_num(tty, &peek, &num1, esc_timeout) &&
-        !tty_readc_noblock(tty, &peek, esc_recovery_timeout)) {
-        return KEY_NONE;
-    }
-    if (peek == ';') {
-        if (!tty_readc_noblock(tty, &peek, esc_timeout)) {
-            return KEY_NONE;
+    while (peek >= '0' && peek <= '?') {
+        if (peek == ';') {
+            if (field == 2 || (digits == 0 && (special == '<' || field > 0))) {
+                valid = false;
+            } else {
+                field++;
+            }
+            digits = 0;
+        } else if (peek <= '9') {
+            const uint32_t digit = peek - '0';
+            const uint32_t value = (digits == 0 ? 0 : params[field]);
+            if (digits == 10 || value > (UINT32_MAX - digit) / 10) {
+                valid = false;
+            } else {
+                params[field] = 10 * value + digit;
+                digits++;
+            }
+        } else {
+            valid = false;
         }
-        if (!tty_read_csi_num(tty, &peek, &num2, esc_timeout) &&
+        if (!tty_readc_noblock(tty, &peek, esc_timeout) &&
             !tty_readc_noblock(tty, &peek, esc_recovery_timeout)) {
             return KEY_NONE;
         }
     }
-
+    if (!valid || (field > 0 && digits == 0)) {
+        return KEY_NONE;
+    }
+    uint32_t num1 = params[0];
+    uint32_t num2 = params[1];
+    const uint32_t num3 = params[2];
     if (special == '<') {
-        while (peek == ';') {
-            if (!tty_readc_noblock(tty, &peek, esc_timeout)) {
-                return KEY_NONE;
-            }
-            if (!tty_read_csi_num(tty, &peek, &num3, esc_timeout) &&
-                !tty_readc_noblock(tty, &peek, esc_recovery_timeout)) {
-                return KEY_NONE;
-            }
+        if (c1 != '[' || (peek != 'M' && peek != 'm') || field != 2 || num1 > UINT8_MAX ||
+            num2 == 0 || num2 > INT32_MAX || num3 == 0 || num3 > INT32_MAX) {
+            return KEY_NONE;
         }
+        const code_t mouse = esc_decode_mouse_event(tty, num1, num2, num3, peek == 'm', &mods0);
+        return mouse | mods0;
+    }
+    // Kitty encodes eight modifier bits plus one.
+    if (special != 0 || field > 1 || num2 == 0 || num2 > 256) {
+        return KEY_NONE;
+    }
+    if (c1 == '[' && !extra_starter && peek == '~' && field == 0 && digits == 3 && mods0 == 0 &&
+        (num1 == 200 || num1 == 201)) {
+        return (num1 == 200 ? IC_KEY_PASTE_START : IC_KEY_PASTE_END);
     }
 
     // the final character (we do not allow 'intermediate characters')
@@ -32077,8 +32823,7 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
     }
 
     // parameter 2 determines the modifiers (1 + bitmask: shift=0x1,alt=0x2,ctrl=0x4)
-    // kitty protocol can add lock bits (caps=0x40,num=0x80), so avoid upper bounds.
-    if (special != '<' && num2 > 1) {
+    if (num2 > 1) {
         if (num2 == 9) {
             num2 = 3;  // iTerm2 in xterm mode
         }
@@ -32096,12 +32841,15 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
 
     // and translate
     code_t code = KEY_NONE;
-    if (c1 == '[' && special == '<' && (final == 'M' || final == 'm')) {
-        code = esc_decode_mouse_event(tty, num1, num2, num3, final == 'm', &modifiers);
-    } else if (c1 == '[' && special == 0 && final == 'I') {
+    if (c1 == '[' && final == 'n') {
+        size_t length = 0;
+        if (tty_key_bytes(tty, &length) != NULL) {
+            code = IC_KEY_EVENT_DEVICE_STATUS;
+        }
+    } else if (c1 == '[' && final == 'I' && field == 0 && digits == 0) {
         code = KEY_EVENT_FOCUS_IN;
         tty_set_focus_lost(tty, false);
-    } else if (c1 == '[' && special == 0 && final == 'O') {
+    } else if (c1 == '[' && final == 'O' && field == 0 && digits == 0) {
         code = KEY_EVENT_FOCUS_OUT;
         tty_set_focus_lost(tty, true);
     } else if (final == '~') {
@@ -32109,7 +32857,7 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
         code = esc_decode_vt(num1);
     } else if (c1 == '[' && final == 'u') {
         // unicode; larger values would alias internal event codes such as paste end.
-        code = num1 <= KEY_UNICODE_MAX ? ic_key_unicode(num1) : KEY_NONE;
+        code = unicode_is_valid_codepoint(num1) ? ic_key_unicode(num1) : KEY_NONE;
     } else if (c1 == 'O' && ((final >= 'A' && final <= 'Z') || (final >= 'a' && final <= 'z'))) {
         // ss3
         code = esc_decode_ss3(final);
@@ -32700,6 +33448,25 @@ bool unicode_is_valid_codepoint(unicode_codepoint_t codepoint) {
 
 bool unicode_is_control_codepoint(unicode_codepoint_t codepoint) {
     return (codepoint < 0x20) || (codepoint >= 0x7F && codepoint < 0xA0);
+}
+
+ssize_t unicode_bidi_glyph(unicode_codepoint_t codepoint, char* out) {
+    if (codepoint != 0x061C && codepoint != 0x200E && codepoint != 0x200F &&
+        !(codepoint >= 0x202A && codepoint <= 0x202E) &&
+        !(codepoint >= 0x2066 && codepoint <= 0x2069)) {
+        return 0;
+    }
+    if (out != NULL) {
+        static const char hex[] = "0123456789ABCDEF";
+        out[0] = '<';
+        out[1] = 'U';
+        out[2] = '+';
+        for (int i = 0; i < 4; ++i) {
+            out[6 - i] = hex[(codepoint >> (4 * i)) & 15];
+        }
+        out[7] = '>';
+    }
+    return 8;
 }
 
 static bool unicode_is_combining_codepoint(unicode_codepoint_t codepoint) {

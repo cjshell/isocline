@@ -90,8 +90,9 @@ Run `./build/release/examples/isocline_example_completion_highlight` to try comp
 
 ## Mirror and contribution policy
 
-This repository mirrors `cjsh-isocline/` verbatim from [cjshell/cjsh](https://github.com/cjshell/cjsh/tree/master/cjsh-isocline) on each stable release tag.
-Read [CJSH_COMMIT](CJSH_COMMIT) for the exact mirrored source commit and [VERSION](VERSION) for the package version.
+The `main` branch mirrors [cjsh-isocline/](https://github.com/cjshell/cjsh/tree/master/cjsh-isocline) after each editor change passes the standalone tests.
+[CJSH_COMMIT](CJSH_COMMIT) identifies the source commit. [VERSION](VERSION) tracks the latest stable cjsh release.
+Development builds can include changes since that release. Use a [release tag](https://github.com/cjshell/isocline/releases) to reproduce a stable build.
 
 - [Report editor bugs and submit C source changes](https://github.com/cjshell/cjsh/issues) in `cjshell/cjsh`.
 - [Contributing](CONTRIBUTING.md) explains how to develop packaging, CMake, examples, tests, and documentation here.

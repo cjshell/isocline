@@ -3,7 +3,7 @@ name: CI Build and Test
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'sync/cjsh-*']
   workflow_dispatch:
 
 permissions:
@@ -177,3 +177,59 @@ jobs:
           cmake --preset debug
           cmake --build --preset debug --parallel 4
           ctest --preset debug -j 4
+
+  propose-mirror:
+    if: >-
+      github.repository == 'cjshell/isocline' && github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/heads/sync/cjsh-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      number: ${{ steps.pr.outputs.number }}
+    steps:
+      - id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          number=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --base main --json number --jq '.[0].number // empty')
+          if [[ -z $number ]]; then
+            source=$(gh api "repos/$GITHUB_REPOSITORY/contents/CJSH_COMMIT?ref=$GITHUB_SHA" --jq .content | base64 -d)
+            [[ $source =~ ^[0-9a-f]{40}$ ]]
+            number=$(gh api "repos/$GITHUB_REPOSITORY/pulls" -f base=main -f head="$GITHUB_REF_NAME" \
+              -f title="Mirror the cjsh editor at ${source:0:12}" \
+              -f body="Sync [cjsh-isocline](https://github.com/cjshell/cjsh/tree/$source/cjsh-isocline) and regenerate the single header." --jq .number)
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+  merge-mirror:
+    needs: [propose-mirror, verify-mirror-and-lint, docs, linux-gcc, linux-clang-sanitizers, linux-musl, macos-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Regenerate the candidate from current sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=2 origin "$GITHUB_SHA"
+          [[ $(git rev-parse "$GITHUB_SHA^") == "$(git rev-parse HEAD)" ]]
+          bash tools/prepare-mirror.sh master
+          [[ $(git write-tree) == "$(git rev-parse "$GITHUB_SHA^{tree}")" ]]
+      - name: Merge only the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ needs.propose-mirror.outputs.number }}
+        run: |
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/merge" \
+            -f merge_method=squash -f sha="$GITHUB_SHA" --jq .merged | grep -x true

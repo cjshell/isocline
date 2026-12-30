@@ -182,16 +182,17 @@ static ic_env_t* ic_env_create(void) {
     env->show_scrollbars = true;                // input and menu scrollbars
     env->relative_line_numbers = false;         // absolute numbering by default
     env->highlight_current_line_number = true;  // highlight current line number by default
-    env->allow_line_numbers_with_continuation_prompt = false;  // keep legacy suppression by default
+    env->allow_line_numbers_with_continuation_prompt = true;  // keep line numbers with PS2
     env->replace_prompt_line_with_line_number = false;  // keep final prompt line visible by default
     (void)ic_env_apply_line_wrap_marker(env, NULL);     // default soft-wrap indicator
-    env->completion_preview_lines = 0;
-    env->completion_auto_menu = false;                  // keep automatic completion menus opt-in
-    env->completion_click_accept_enabled = false;       // keep click-to-accept off by default
-    env->menu_highlight_mode = IC_MENU_HIGHLIGHT_NONE;  // keep menu items unhighlighted by default
-    env->no_hint = false;                               // hint (inverted: false = enabled)
-    env->complete_autotab = false;                      // auto tab (disabled by default)
-    env->no_help = false;                               // inline help (inverted: false = enabled)
+    env->word_wrap = true;
+    env->completion_preview_lines = 1;
+    env->completion_auto_menu = false;                    // keep automatic completion menus opt-in
+    env->completion_click_accept_enabled = false;         // keep click-to-accept off by default
+    env->menu_highlight_mode = IC_MENU_HIGHLIGHT_SINGLE;  // highlight the selected menu item
+    env->no_hint = false;                                 // hint (inverted: false = enabled)
+    env->complete_autotab = false;                        // auto tab (disabled by default)
+    env->no_help = false;                                 // inline help (inverted: false = enabled)
     env->no_multiline_indent = false;            // multiline indent (inverted: false = enabled)
     env->singleline_only = false;                // multiline (inverted: false = enabled)
     env->retain_multiline_continuation = false;  // remove "\\" when Enter continues by default
@@ -201,7 +202,7 @@ static ic_env_t* ic_env_create(void) {
     env->multiline_bottom_line_count = 3;      // row margin around the cursor or menu selection
     env->completion_menu_max_line_count = 15;  // visible content rows before scrolling
     env->history_menu_max_line_count = 15;
-    env->history_preview_lines = 0;
+    env->history_preview_lines = 1;
     env->history_tag_expansion = true;
     env->command_palette_max_line_count = 15;
     env->custom_menu_max_line_count = 15;

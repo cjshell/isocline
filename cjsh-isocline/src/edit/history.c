@@ -108,8 +108,17 @@ struct history_store_s {
     ssize_t file_limit;       // Limit that the last writer recorded, or -1 when it is unknown.
 };
 
+typedef struct session_line_s {
+    struct session_line_s* next;
+    ssize_t newer;
+    char* command;
+    char* cwd;
+} session_line_t;
+
 struct history_s {
     const char* fname;
+    const char* file_parent;
+    struct stat parent_status;
     bool shared;  // Another program can hold an append descriptor across transactions.
     alloc_t* mem;
     bool allow_duplicates;
@@ -119,11 +128,13 @@ struct history_s {
     bool directory_subdirs;
     bool directory_parents;
     char* directory;
-    size_t directory_revision;
+    size_t view_revision;
     ssize_t max_entries;
     ssize_t file_max;   // Record limit of the file, or -1 for no limit.
     bool file_changed;  // Another program changed the file during a transaction.
     char* pending;      // This session's unfinished readline entry. Never persisted.
+    session_line_t* session_lines;
+    history_store_t* temporary_view;
     bool persistence_failed;
     history_store_t* disk_store;
     ssize_t disk_max_entries;
@@ -733,7 +744,19 @@ static void history_set_disk_store(history_t* h, history_store_t* store) {
     h->disk_allow_duplicates = h->allow_duplicates;
 }
 
+static bool history_parent_matches(const history_t* h) {
+    struct stat current;
+    const struct stat* saved = &h->parent_status;
+    return h->fname == NULL ||
+           (h->file_parent != NULL && stat(h->file_parent, &current) == 0 &&
+            current.st_dev == saved->st_dev && current.st_ino == saved->st_ino &&
+            current.st_uid == saved->st_uid && current.st_mode == saved->st_mode);
+}
+
 static bool history_refresh_disk_entries(history_t* h) {
+    if (!history_parent_matches(h)) {
+        return false;
+    }
     struct stat current;
     if (h->disk_store != NULL && h->disk_store->has_file_status &&
         h->disk_max_entries == h->max_entries && h->disk_allow_duplicates == h->allow_duplicates &&
@@ -832,13 +855,121 @@ static bool history_store_clone(history_t* h, const history_store_t* src,
     return true;
 }
 
+static void session_lines_free(history_t* h, session_line_t* line) {
+    while (line != NULL) {
+        session_line_t* next = line->next;
+        mem_free(h->mem, line->command);
+        mem_free(h->mem, line->cwd);
+        mem_free(h->mem, line);
+        line = next;
+    }
+}
+
+static void session_lines_advance(history_t* h) {
+    for (session_line_t** slot = &h->session_lines; *slot != NULL; slot = &(*slot)->next) {
+        session_line_t* line = *slot;
+        line->newer++;
+        if (h->max_entries >= 0 && line->newer >= h->max_entries) {
+            session_lines_free(h, line);
+            *slot = NULL;
+            break;
+        }
+    }
+}
+
+ic_private bool history_push_session(history_t* h, const char* entry, const char* cwd) {
+    if (h == NULL || history_is_disabled(h) || entry == NULL || *entry == 0) {
+        return false;
+    }
+    session_line_t* line = mem_zalloc_tp(h->mem, session_line_t);
+    if (line == NULL) {
+        return false;
+    }
+    line->command = mem_strdup(h->mem, entry);
+    line->cwd = mem_strdup(h->mem, cwd == NULL ? "" : cwd);
+    if (line->command == NULL || line->cwd == NULL) {
+        session_lines_free(h, line);
+        return false;
+    }
+    session_lines_advance(h);
+    line->next = h->session_lines;
+    h->session_lines = line;
+    h->view_revision++;
+    return true;
+}
+
+ic_private bool history_set_view(history_t* h, const char* const* entries, const char* cwd) {
+    if (h == NULL) {
+        return false;
+    }
+    history_store_t* view = NULL;
+    if (entries != NULL) {
+        view = history_store_new(h->mem);
+        if (view == NULL) {
+            return false;
+        }
+        for (; *entries != NULL; ++entries) {
+            history_entry_t entry = {0};
+            entry.command = history_arena_strdup(h->mem, &view->arena, *entries);
+            if (entry.command == NULL ||
+                !history_entry_set_metadata(h->mem, &view->arena, &entry, k_history_cwd_key,
+                                            cwd == NULL ? "" : cwd)) {
+                history_store_release(view);
+                return false;
+            }
+            history_entry_refresh_identity_hash(&entry);
+            if (!history_store_append(view, entry)) {
+                history_store_release(view);
+                return false;
+            }
+        }
+    }
+    history_store_release(h->temporary_view);
+    h->temporary_view = view;
+    h->view_revision++;
+    return true;
+}
+
+// Keep session lines out of the disk store even when the file needs a rewrite.
+static history_store_t* history_editor_store(history_t* h) {
+    if (h->temporary_view != NULL) {
+        return history_store_retain(h->temporary_view);
+    }
+    if (h->session_lines == NULL) {
+        return history_store_retain(h->disk_store);
+    }
+    history_store_t* store = NULL;
+    if (!history_store_clone(h, h->disk_store, &store)) {
+        return NULL;
+    }
+    for (const session_line_t* line = h->session_lines; line != NULL; line = line->next) {
+        history_entry_t entry = {0};
+        entry.command = history_arena_strdup(h->mem, &store->arena, line->command);
+        if (entry.command == NULL ||
+            !history_entry_set_metadata(h->mem, &store->arena, &entry, k_history_cwd_key,
+                                        line->cwd) ||
+            !history_store_reserve(store, store->count + 1)) {
+            history_store_release(store);
+            return NULL;
+        }
+        history_entry_refresh_identity_hash(&entry);
+        const ssize_t pos = store->count > line->newer ? store->count - line->newer : 0;
+        memmove(store->entries + pos + 1, store->entries + pos,
+                (size_t)(store->count - pos) * sizeof(entry));
+        store->entries[pos] = entry;
+        store->count++;
+    }
+    history_store_prune_to_max(h, store);
+    return store;
+}
+
 ic_private bool history_snapshot_load(history_t* h, history_snapshot_t* snap, bool dedup) {
     history_snapshot_free(h, snap);
     snap->dedup = dedup;
     snap->disabled = history_is_disabled(h);
     snap->max_entries = h->max_entries;
     snap->allow_duplicates = h->allow_duplicates;
-    snap->directory_revision = h->directory_revision;
+    snap->view_revision = h->view_revision;
     snap->had_pending = !history_is_disabled(h) && h->pending != NULL;
     snap->has_file_status = h->fname != NULL && stat(h->fname, &snap->file_status) == 0;
     if (history_is_disabled(h)) {
@@ -850,13 +981,17 @@ ic_private bool history_snapshot_load(history_t* h, history_snapshot_t* snap, bo
         return false;
     }
 
-    history_store_t* store = h->disk_store;
+    history_store_t* store = history_editor_store(h);
+    if (store == NULL && h->session_lines != NULL) {
+        return false;
+    }
     ssize_t* filtered = NULL;
     ssize_t filtered_count = 0;
 
     if (h->directory_aware && store != NULL && store->count > 0) {
         filtered = mem_malloc_tp_n(h->mem, ssize_t, store->count);
         if (filtered == NULL) {
+            history_store_release(store);
             return false;
         }
         for (ssize_t i = 0; i < store->count; ++i) {
@@ -870,12 +1005,13 @@ ic_private bool history_snapshot_load(history_t* h, history_snapshot_t* snap, bo
     if (snap->had_pending) {
         pending_copy = mem_strdup(h->mem, h->pending);
         if (pending_copy == NULL) {
+            history_store_release(store);
             mem_free(h->mem, filtered);
             return false;
         }
     }
 
-    snap->store = history_store_retain(store);
+    snap->store = store;
     snap->entries = (store != NULL ? store->entries : NULL);
     snap->filtered_indices = filtered;
     snap->filtered_count = filtered_count;
@@ -894,7 +1030,7 @@ ic_private bool history_snapshot_load(history_t* h, history_snapshot_t* snap, bo
 ic_private bool history_snapshot_is_current(const history_t* h, const history_snapshot_t* snap) {
     if (!snap->loaded || snap->max_entries != h->max_entries ||
         snap->disabled != history_is_disabled(h) || snap->allow_duplicates != h->allow_duplicates ||
-        snap->directory_revision != h->directory_revision) {
+        snap->view_revision != h->view_revision) {
         return false;
     }
     const bool has_pending = !history_is_disabled(h) && h->pending != NULL;
@@ -1059,7 +1195,7 @@ ic_private history_t* history_new(alloc_t* mem) {
     }
     h->mem = mem;
     h->auto_add = true;
-    h->fuzzy_case_sensitive = true;
+    h->fuzzy_case_sensitive = false;
     h->max_entries = IC_DEFAULT_HISTORY;
     h->file_max = IC_HISTORY_FILE_LIMIT_DEFAULT;
     return h;
@@ -1070,10 +1206,13 @@ ic_private void history_free(history_t* h) {
         return;
     }
     mem_free(h->mem, h->pending);
+    session_lines_free(h, h->session_lines);
     mem_free(h->mem, h->directory);
+    history_store_release(h->temporary_view);
     history_store_release(h->disk_store);
     h->disk_store = NULL;
     mem_free(h->mem, h->fname);
+    mem_free(h->mem, h->file_parent);
     h->fname = NULL;
     mem_free(h->mem, h);
 }
@@ -1104,7 +1243,7 @@ ic_private bool history_enable_directory(history_t* h, bool enable) {
     bool previous = h->directory_aware;
     if (previous != enable) {
         h->directory_aware = enable;
-        h->directory_revision++;
+        h->view_revision++;
     }
     return previous;
 }
@@ -1117,7 +1256,7 @@ ic_private bool history_enable_directory_subdirs(history_t* h, bool enable) {
     bool previous = h->directory_subdirs;
     if (previous != enable) {
         h->directory_subdirs = enable;
-        h->directory_revision++;
+        h->view_revision++;
     }
     return previous;
 }
@@ -1130,7 +1269,7 @@ ic_private bool history_enable_directory_parents(history_t* h, bool enable) {
     bool previous = h->directory_parents;
     if (previous != enable) {
         h->directory_parents = enable;
-        h->directory_revision++;
+        h->view_revision++;
     }
     return previous;
 }
@@ -1149,7 +1288,7 @@ ic_private bool history_set_directory(history_t* h, const char* directory) {
     char* copy = mem_strdup(h->mem, directory);
     mem_free(h->mem, h->directory);
     h->directory = copy;
-    h->directory_revision++;
+    h->view_revision++;
     return copy != NULL;
 }
 
@@ -1446,6 +1585,9 @@ ic_private bool history_push_with_metadata(history_t* h, const char* entry,
                                                  attempts == IC_HISTORY_WRITE_ATTEMPTS - 1);
     } while (!ok && history_retry_transaction(h, &attempts));
     history_end_transaction(h, fd, ok);
+    if (ok) {
+        session_lines_advance(h);
+    }
     return ok;
 }
 
@@ -1514,6 +1656,9 @@ ic_private void history_remove_last(history_t* h) {
 }
 
 ic_private bool history_clear(history_t* h) {
+    session_lines_free(h, h->session_lines);
+    h->session_lines = NULL;
+    h->view_revision++;
     mem_free(h->mem, h->pending);
     h->pending = NULL;
     const int fd = history_begin_transaction(h);

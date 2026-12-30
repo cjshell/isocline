@@ -291,6 +291,25 @@ bool unicode_is_control_codepoint(unicode_codepoint_t codepoint) {
     return (codepoint < 0x20) || (codepoint >= 0x7F && codepoint < 0xA0);
 }
 
+ssize_t unicode_bidi_glyph(unicode_codepoint_t codepoint, char* out) {
+    if (codepoint != 0x061C && codepoint != 0x200E && codepoint != 0x200F &&
+        !(codepoint >= 0x202A && codepoint <= 0x202E) &&
+        !(codepoint >= 0x2066 && codepoint <= 0x2069)) {
+        return 0;
+    }
+    if (out != NULL) {
+        static const char hex[] = "0123456789ABCDEF";
+        out[0] = '<';
+        out[1] = 'U';
+        out[2] = '+';
+        for (int i = 0; i < 4; ++i) {
+            out[6 - i] = hex[(codepoint >> (4 * i)) & 15];
+        }
+        out[7] = '>';
+    }
+    return 8;
+}
+
 static bool unicode_is_combining_codepoint(unicode_codepoint_t codepoint) {
     return is_in_intervals(codepoint, kCombiningTable,
                            sizeof(kCombiningTable) / sizeof(unicode_interval_t));

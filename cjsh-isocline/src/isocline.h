@@ -183,6 +183,13 @@ typedef void(ic_readline_event_fun_t)(void* arg);
 /// not write directly to the terminal or recursively call readline.
 void ic_set_readline_event_callback(ic_readline_event_fun_t* callback, void* arg);
 
+/// Enable or disable input notifications between keys. The caller retains ownership of the
+/// descriptor.
+bool ic_monitor_fd(int fd, bool enabled);
+/// Consume a descriptor notification in the readline event callback. Return -1 if none is pending.
+/// If events is non-null, store the poll flags there.
+int ic_take_ready_fd(short* events);
+
 /// Copy text for display above the active prompt at the next safe editing boundary.
 /// Call only on the readline thread, including from completion/render callbacks.
 /// Text is not interpreted as BBCode; a trailing newline is added if needed.
@@ -206,6 +213,25 @@ typedef bool(ic_unhandled_key_fun_t)(ic_keycode_t key, void* arg);
 /// @param callback The callback function to invoke for runoff keys, or NULL to disable
 /// @param arg User-provided argument that will be passed to the callback
 void ic_set_unhandled_key_handler(ic_unhandled_key_fun_t* callback, void* arg);
+
+/// Observe the editor lifecycle and handle keys before the default bindings.
+/// Return true for IC_EDITOR_KEY to consume the key.
+/// Return true for IC_EDITOR_PASTE_CONTROL to insert the control byte as text.
+/// Return true for IC_EDITOR_WAKE to read one terminal byte before any queued input.
+typedef enum ic_editor_event_e {
+    IC_EDITOR_BEGIN,
+    IC_EDITOR_KEY,
+    IC_EDITOR_KEYMAP,
+    IC_EDITOR_END,
+    IC_EDITOR_PASTE_CONTROL,
+    IC_EDITOR_WAKE
+} ic_editor_event_t;
+typedef bool(ic_editor_fun_t)(ic_editor_event_t event, ic_keycode_t key, void* arg);
+void ic_set_editor_callback(ic_editor_fun_t* callback, void* arg);
+
+/// Return the original bytes of the current key until the next key read.
+/// For example, CSI and SS3 can encode the same arrow key.
+const char* ic_key_bytes(size_t* length);
 
 /// Temporarily release the terminal owned by an active readline editor.
 /// Use this before launching an external interactive program from a runoff callback.
@@ -369,9 +395,19 @@ bool ic_push_key_sequence(const ic_keycode_t* keys, size_t count);
 /// On `false`, no bytes are queued.
 bool ic_push_raw_input(const uint8_t* data, size_t length);
 
+/// Insert a byte sequence before queued raw input. Preserve the order of its bytes.
+/// Return false if the terminal or memory is unavailable.
+bool ic_prepend_raw_input(const uint8_t* data, size_t length);
+
+/// Count unread bytes from ic_prepend_raw_input(). Exclude terminal typeahead.
+size_t ic_prepended_input_count(void);
+
 /// Read the next decoded key event from the terminal within `timeout_ms` milliseconds.
 /// Return `true` and store the key in `out_key` when a key arrives before timeout.
 bool ic_read_next_key_timeout(long timeout_ms, ic_keycode_t* out_key);
+
+/// Read one byte of an incomplete key. Leave editor notifications pending.
+bool ic_read_continuation_byte(long timeout_ms, uint8_t* out_byte);
 
 /// Callback that decides if isocline may opportunistically capture currently
 /// queued terminal input for typeahead.
@@ -419,6 +455,9 @@ bool ic_vi_mode_is_enabled(void);
 /// Return the active Vi submode during readline, or IC_VI_MODE_INSERT otherwise.
 ic_vi_mode_t ic_get_vi_mode(void);
 
+/// Change the active Vi keymap without moving the cursor.
+bool ic_set_vi_mode(ic_vi_mode_t mode);
+
 /// Set the current input buffer to the specified string.
 /// This function can only be called while a readline operation is active.
 /// @param buffer The string to set as the current input buffer. If NULL, clears the buffer.
@@ -431,6 +470,21 @@ bool ic_set_buffer(const char* buffer);
 /// @returns A pointer to the current buffer content, or NULL if no readline operation is active.
 ///          The returned string should NOT be freed by the caller.
 const char* ic_get_buffer(void);
+
+/// Add display text before or after the editable buffer. Empty text clears it.
+bool ic_set_display_text(bool before, const char* text);
+
+/// Return the display text for this line, or NULL if the editor has none.
+const char* ic_get_display_text(bool before);
+
+/// Return the input height from the last redraw, including wrapped lines.
+size_t ic_input_rows(void);
+
+/// Count unread terminal bytes. Exclude keys from ic_prepend_raw_input().
+size_t ic_pending_input_count(void);
+
+/// Refresh the editor now. Show the optional message until the next redraw.
+bool ic_redraw_input(const char* message);
 
 /// Get the current cursor position in the input buffer.
 /// This function can only be called while a readline operation is active.
@@ -446,6 +500,13 @@ bool ic_get_cursor_pos(size_t* out_pos);
 bool ic_set_cursor_pos(size_t pos);
 
 bool ic_request_submit(void);
+
+/// Interrupt the current edit after the callback returns.
+bool ic_request_interrupt(void);
+
+/// Read keys into the active buffer until the user submits or cancels the edit.
+/// This call preserves the outer editor and its history entry.
+ic_readline_disposition_t ic_recursive_edit(void);
 
 /// Preserve the current prompt and input as terminal output, then continue the
 /// active readline operation on a fresh copy of the same prompt.
@@ -587,6 +648,13 @@ typedef struct ic_history_metadata_s {
 /// either key is only recorded when provided; a value of `0` requests isocline's generated value.
 void ic_history_add_with_metadata(const char* entry, const ic_history_metadata_t* metadata,
                                   size_t metadata_count);
+
+/// Keep the command in this editor session without writing it to the history file.
+bool ic_history_add_session(const char* entry, const char* cwd);
+
+/// Show a temporary list of commands from oldest to newest. End the list with NULL.
+/// Pass NULL for entries to restore the editor history. This function leaves the file unchanged.
+bool ic_history_set_view(const char* const* entries, const char* cwd);
 
 /// Add an entry to the history
 void ic_history_add(const char* entry);
@@ -858,19 +926,19 @@ bool ic_enable_history_auto_add(bool enable);
 /// Returns the previous setting.
 bool ic_enable_history_duplicates(bool enable);
 
-/// Configure whether the fuzzy history search menu matches case-sensitively (default: enabled).
+/// Configure whether the fuzzy history search menu matches case-sensitively (default: disabled).
 /// Returns the previous setting.
 bool ic_enable_history_fuzzy_case_sensitive(bool enable);
 
 /// Report whether the fuzzy history search menu currently matches case-sensitively.
 bool ic_history_fuzzy_search_is_case_sensitive(void);
 
-/// Expand the selected history command if it exceeds one row (default: false).
+/// Show the selected history command preview (default: enabled, 1 row).
 /// Return the previous setting.
 bool ic_enable_history_preview(bool enable);
 bool ic_history_preview_is_enabled(void);
 
-/// Set the preview limit in terminal rows. Use 0 to disable the preview.
+/// Set the preview limit in terminal rows (default: 1). Use 0 to disable the preview.
 /// Use SIZE_MAX to let the available terminal space set the limit.
 /// Return the previous limit.
 size_t ic_set_history_preview_lines(size_t lines);
@@ -962,13 +1030,13 @@ bool ic_enable_auto_tab(bool enable);
 /// Return the current setting without changing it.
 bool ic_auto_tab_is_enabled(void);
 
-/// Show the selected completion in the input buffer when enabled (default: false).
+/// Show the selected completion in the input buffer (default: enabled, 1 row).
 /// Return the previous setting.
 bool ic_enable_completion_preview(bool enable);
 /// Return the current setting without changing it.
 bool ic_completion_preview_is_enabled(void);
 
-/// Set the preview limit in terminal rows. Use 0 to disable the preview.
+/// Set the preview limit in terminal rows (default: 1). Use 0 to disable the preview.
 /// Use SIZE_MAX to let the available terminal space set the limit.
 /// Return the previous limit.
 size_t ic_set_completion_preview_lines(size_t lines);
@@ -1013,8 +1081,8 @@ typedef enum ic_menu_highlight_mode_e {
     IC_MENU_HIGHLIGHT_REVERSE = 3,
 } ic_menu_highlight_mode_t;
 
-/// Configure syntax highlighting for completion and history menu items.
-/// `none` preserves the legacy unhighlighted menu, `single` highlights only
+/// Configure syntax highlighting for completion and history menu items (default: single).
+/// `none` keeps menu items unhighlighted, `single` highlights only
 /// the selected item, `all` highlights every rendered item, and `reverse`
 /// highlights every rendered item except the selected item.
 /// Returns the previous mode.
@@ -1114,8 +1182,8 @@ bool ic_line_numbers_are_enabled(void);
 bool ic_line_numbers_are_relative(void);
 
 /// Allow line numbers to remain visible even when a continuation prompt marker is configured.
-/// When disabled (default), setting a continuation prompt hides multiline line numbers.
-/// Returns the previous state.
+/// When enabled (default), multiline line numbers stay visible even when a continuation prompt
+/// is set. Returns the previous state.
 bool ic_enable_line_numbers_with_continuation_prompt(bool enable);
 
 /// Returns whether line numbers stay visible when a continuation prompt is set.
@@ -1143,7 +1211,7 @@ bool ic_enable_current_line_number_highlight(bool enable);
 /// Returns whether current line number highlighting is enabled.
 bool ic_current_line_number_highlight_is_enabled(void);
 
-/// Keep input words together when they fit on the next row. The default is off.
+/// Keep input words together when they fit on the next row. The default is on.
 /// Return the previous setting.
 bool ic_enable_word_wrap(bool enable);
 /// Return the current word wrap setting.
@@ -1709,7 +1777,8 @@ void* ic_malloc(size_t sz);
 const char* ic_strdup(const char* s);
 
 /// Escape text for literal display in bbcode markup.
-/// Put a backslash before each `[` and `\`. Replace C0 and DEL bytes with spaces.
+/// Put a backslash before each `[` and `\`.
+/// Replace control bytes and invalid UTF-8 with spaces. Show direction controls as Unicode numbers.
 /// Return a new string to release with ic_free().
 /// Return NULL if text is NULL or memory allocation fails.
 char* ic_escape_bbcode(const char* text);

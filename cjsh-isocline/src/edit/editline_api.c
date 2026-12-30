@@ -39,6 +39,17 @@ ic_public ic_vi_mode_t ic_get_vi_mode(void) {
     return env->current_editor->vi_mode;
 }
 
+ic_public bool ic_set_vi_mode(ic_vi_mode_t mode) {
+    ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->current_editor == NULL || !env->vi_mode_enabled ||
+        (mode != IC_VI_MODE_INSERT && mode != IC_VI_MODE_NORMAL)) {
+        return false;
+    }
+    edit_vi_reset_pending(env->current_editor);
+    edit_vi_set_mode(env, env->current_editor, mode);
+    return true;
+}
+
 ic_public bool ic_set_buffer(const char* buffer) {
     ic_env_t* env = ic_get_env();
     if (env == NULL || env->current_editor == NULL) {
@@ -72,6 +83,77 @@ ic_public const char* ic_get_buffer(void) {
 
     editor_t* eb = env->current_editor;
     return sbuf_string(eb->input);
+}
+
+ic_public bool ic_set_display_text(bool before, const char* text) {
+    ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->current_editor == NULL) {
+        return false;
+    }
+    editor_t* eb = env->current_editor;
+    char** slot = before ? &eb->display_prefix : &eb->display_suffix;
+    char* copy = NULL;
+    if (text != NULL && *text != 0) {
+        copy = mem_strdup(env->mem, text);
+        if (copy == NULL) {
+            return false;
+        }
+    }
+    mem_free(env->mem, *slot);
+    *slot = copy;
+    return true;
+}
+
+ic_public const char* ic_get_display_text(bool before) {
+    const ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->current_editor == NULL) {
+        return NULL;
+    }
+    return before ? env->current_editor->display_prefix : env->current_editor->display_suffix;
+}
+
+ic_public size_t ic_input_rows(void) {
+    const ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->current_editor == NULL) {
+        return 0;
+    }
+    return (size_t)env->current_editor->input_rows;
+}
+
+ic_public size_t ic_pending_input_count(void) {
+    const ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->current_editor == NULL) {
+        return 0;
+    }
+    return env->readline_terminal_suspended ? env->current_editor->pending_input
+                                            : tty_pending_bytes(env->tty);
+}
+
+ic_public bool ic_redraw_input(const char* message) {
+    ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->current_editor == NULL) {
+        return false;
+    }
+    editor_t* eb = env->current_editor;
+    stringbuf_t* saved = eb->status;
+    stringbuf_t* status = NULL;
+    if (message != NULL && *message != 0) {
+        status = sbuf_new(env->mem);
+        if (status == NULL || sbuf_append(status, message) != ic_strlen(message)) {
+            sbuf_free(status);
+            return false;
+        }
+        eb->status = status;
+    }
+    bool ok = true;
+    if (env->readline_terminal_suspended) {
+        ok = ic_resume_readline_terminal() && ic_suspend_readline_terminal();
+    } else {
+        edit_refresh(env, eb);
+    }
+    eb->status = saved;
+    sbuf_free(status);
+    return ok;
 }
 
 ic_public bool ic_execute_key_action(ic_key_action_t action) {
@@ -124,6 +206,8 @@ ic_public bool ic_suspend_readline_terminal(void) {
     }
 
     editor_t* eb = env->current_editor;
+    // Canonical mode can hide bytes until the next newline.
+    eb->pending_input = tty_pending_bytes(env->tty);
     env->suspended_mouse_reporting_enabled = eb->mouse_reporting_enabled;
     env->suspended_focus_reporting_enabled = eb->mouse_focus_reporting_enabled;
 
@@ -193,6 +277,54 @@ ic_public bool ic_request_submit(void) {
     editor_t* eb = env->current_editor;
     eb->request_submit = true;
     return true;
+}
+
+ic_public bool ic_request_interrupt(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->current_editor == NULL) {
+        return false;
+    }
+    editor_t* eb = env->current_editor;
+    eb->request_interrupt = true;
+    return true;
+}
+
+ic_public ic_readline_disposition_t ic_recursive_edit(void) {
+    ic_env_t* env = ic_get_env();
+    if (env == NULL || env->current_editor == NULL || env->tty == NULL || env->term == NULL) {
+        return IC_READLINE_DISPOSITION_ERROR;
+    }
+    const bool suspended = env->readline_terminal_suspended;
+    if (suspended && !ic_resume_readline_terminal()) {
+        return IC_READLINE_DISPOSITION_ERROR;
+    }
+    editor_t* eb = env->current_editor;
+    const bool submit = eb->request_submit;
+    const bool interrupt = eb->request_interrupt;
+    const bool dispatch = eb->main_key_dispatch;
+    eb->request_submit = false;
+    eb->request_interrupt = false;
+    const code_t key = edit_read_keys(env, eb, false, true);
+    eb->main_key_dispatch = dispatch;
+    eb->request_submit = submit;
+    eb->request_interrupt = interrupt;
+    if (suspended) {
+        (void)ic_suspend_readline_terminal();
+    }
+    switch (key) {
+        case KEY_NONE:
+            return IC_READLINE_DISPOSITION_IDLE;
+        case KEY_CTRL_D:
+            return IC_READLINE_DISPOSITION_EOF;
+        case KEY_EVENT_STOP:
+            return IC_READLINE_DISPOSITION_STOP;
+        case KEY_CTRL_C:
+        case KEY_EVENT_INTERRUPT:
+        case KEY_BELL:
+            return IC_READLINE_DISPOSITION_INTERRUPT;
+        default:
+            return IC_READLINE_DISPOSITION_SUBMIT;
+    }
 }
 
 ic_public bool ic_current_loop_advance_with_prompt(const char* new_buffer,

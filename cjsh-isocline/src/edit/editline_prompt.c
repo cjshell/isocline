@@ -224,7 +224,7 @@ static void edit_write_row_text(ic_env_t* env, const char* text, ssize_t len, co
         const bool allocated = (shown != NULL && (attrs == NULL || shown_attrs != NULL));
         ssize_t n = 0;
         for (ssize_t i = 0; i < len;) {
-            char glyph[5];
+            char glyph[8];
             const ssize_t glyph_len = str_caret_glyph(text + i, glyph);
             ssize_t step =
                 (glyph_len > 0 ? str_caret_unit(text + i, NULL) : str_next_ofs(text, len, i, NULL));

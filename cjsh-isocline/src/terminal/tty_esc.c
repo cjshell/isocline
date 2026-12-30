@@ -35,6 +35,7 @@
 #include "common.h"
 #include "keycodes.h"
 #include "tty.h"
+#include "unicode.h"
 
 // clang-format off
 /*-------------------------------------------------------------
@@ -167,10 +168,6 @@ static code_t esc_decode_vt(uint32_t vt_code) {
             return KEY_HOME;
         case 8:
             return KEY_END;
-        case 200:
-            return IC_KEY_PASTE_START;  // Bracketed paste start
-        case 201:
-            return IC_KEY_PASTE_END;  // Bracketed paste end
         default:
             if (vt_code >= 10 && vt_code <= 15) {
                 return KEY_F(1 + (vt_code - 10));
@@ -391,26 +388,6 @@ static code_t esc_decode_mouse_event(tty_t* tty, uint32_t mouse_code, uint32_t m
     return code;
 }
 
-static bool tty_read_csi_num(tty_t* tty, uint8_t* ppeek, uint32_t* num, long esc_timeout) {
-    *num = 1;  // default
-    ssize_t count = 0;
-    uint32_t i = 0;
-    while (*ppeek >= '0' && *ppeek <= '9' && count < 16) {
-        uint8_t digit = *ppeek - '0';
-        count++;
-        i = 10 * i + digit;
-        if (!tty_readc_noblock(tty, ppeek, esc_timeout)) {
-            *num = i;
-            *ppeek = 0;
-            return false;
-        }
-    }
-    if (count > 0) {
-        *num = i;
-    }
-    return true;
-}
-
 static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, long esc_timeout) {
     // CSI starts with 0x9b (c1=='[') | ESC [ (c1=='[') | ESC [Oo?] (c1 == 'O')
     // /* = SS3 */
@@ -418,7 +395,8 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
     // check for extra starter '[' (Linux sends ESC [ [ 15 ~  for F5 for
     // example). ESC [ O is a complete focus-out report, so 'O' is not a starter:
     // reading past it would consume the next key.
-    if (c1 == '[' && peek == '[') {
+    const bool extra_starter = (c1 == '[' && peek == '[');
+    if (extra_starter) {
         uint8_t cx = peek;
         if (tty_readc_noblock(tty, &peek, esc_timeout)) {
             c1 = cx;
@@ -455,35 +433,58 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
         }
     }
 
-    // up to 2 parameters that default to 1
-    uint32_t num1 = 1;
-    uint32_t num2 = 1;
-    uint32_t num3 = 1;
+    // Consume all parameters, even after an invalid digit or field.
+    uint32_t params[3] = {1, 1, 1};
+    size_t field = 0;
+    unsigned digits = 0;
+    bool valid = true;
     const long esc_recovery_timeout = (esc_timeout < 100 ? 100 : esc_timeout);
-    if (!tty_read_csi_num(tty, &peek, &num1, esc_timeout) &&
-        !tty_readc_noblock(tty, &peek, esc_recovery_timeout)) {
-        return KEY_NONE;
-    }
-    if (peek == ';') {
-        if (!tty_readc_noblock(tty, &peek, esc_timeout)) {
-            return KEY_NONE;
+    while (peek >= '0' && peek <= '?') {
+        if (peek == ';') {
+            if (field == 2 || (digits == 0 && (special == '<' || field > 0))) {
+                valid = false;
+            } else {
+                field++;
+            }
+            digits = 0;
+        } else if (peek <= '9') {
+            const uint32_t digit = peek - '0';
+            const uint32_t value = (digits == 0 ? 0 : params[field]);
+            if (digits == 10 || value > (UINT32_MAX - digit) / 10) {
+                valid = false;
+            } else {
+                params[field] = 10 * value + digit;
+                digits++;
+            }
+        } else {
+            valid = false;
         }
-        if (!tty_read_csi_num(tty, &peek, &num2, esc_timeout) &&
+        if (!tty_readc_noblock(tty, &peek, esc_timeout) &&
             !tty_readc_noblock(tty, &peek, esc_recovery_timeout)) {
             return KEY_NONE;
         }
     }
-
+    if (!valid || (field > 0 && digits == 0)) {
+        return KEY_NONE;
+    }
+    uint32_t num1 = params[0];
+    uint32_t num2 = params[1];
+    const uint32_t num3 = params[2];
     if (special == '<') {
-        while (peek == ';') {
-            if (!tty_readc_noblock(tty, &peek, esc_timeout)) {
-                return KEY_NONE;
-            }
-            if (!tty_read_csi_num(tty, &peek, &num3, esc_timeout) &&
-                !tty_readc_noblock(tty, &peek, esc_recovery_timeout)) {
-                return KEY_NONE;
-            }
+        if (c1 != '[' || (peek != 'M' && peek != 'm') || field != 2 || num1 > UINT8_MAX ||
+            num2 == 0 || num2 > INT32_MAX || num3 == 0 || num3 > INT32_MAX) {
+            return KEY_NONE;
         }
+        const code_t mouse = esc_decode_mouse_event(tty, num1, num2, num3, peek == 'm', &mods0);
+        return mouse | mods0;
+    }
+    // Kitty encodes eight modifier bits plus one.
+    if (special != 0 || field > 1 || num2 == 0 || num2 > 256) {
+        return KEY_NONE;
+    }
+    if (c1 == '[' && !extra_starter && peek == '~' && field == 0 && digits == 3 && mods0 == 0 &&
+        (num1 == 200 || num1 == 201)) {
+        return (num1 == 200 ? IC_KEY_PASTE_START : IC_KEY_PASTE_END);
     }
 
     // the final character (we do not allow 'intermediate characters')
@@ -530,8 +531,7 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
     }
 
     // parameter 2 determines the modifiers (1 + bitmask: shift=0x1,alt=0x2,ctrl=0x4)
-    // kitty protocol can add lock bits (caps=0x40,num=0x80), so avoid upper bounds.
-    if (special != '<' && num2 > 1) {
+    if (num2 > 1) {
         if (num2 == 9) {
             num2 = 3;  // iTerm2 in xterm mode
         }
@@ -549,12 +549,15 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
 
     // and translate
     code_t code = KEY_NONE;
-    if (c1 == '[' && special == '<' && (final == 'M' || final == 'm')) {
-        code = esc_decode_mouse_event(tty, num1, num2, num3, final == 'm', &modifiers);
-    } else if (c1 == '[' && special == 0 && final == 'I') {
+    if (c1 == '[' && final == 'n') {
+        size_t length = 0;
+        if (tty_key_bytes(tty, &length) != NULL) {
+            code = IC_KEY_EVENT_DEVICE_STATUS;
+        }
+    } else if (c1 == '[' && final == 'I' && field == 0 && digits == 0) {
         code = KEY_EVENT_FOCUS_IN;
         tty_set_focus_lost(tty, false);
-    } else if (c1 == '[' && special == 0 && final == 'O') {
+    } else if (c1 == '[' && final == 'O' && field == 0 && digits == 0) {
         code = KEY_EVENT_FOCUS_OUT;
         tty_set_focus_lost(tty, true);
     } else if (final == '~') {
@@ -562,7 +565,7 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
         code = esc_decode_vt(num1);
     } else if (c1 == '[' && final == 'u') {
         // unicode; larger values would alias internal event codes such as paste end.
-        code = num1 <= KEY_UNICODE_MAX ? ic_key_unicode(num1) : KEY_NONE;
+        code = unicode_is_valid_codepoint(num1) ? ic_key_unicode(num1) : KEY_NONE;
     } else if (c1 == 'O' && ((final >= 'A' && final <= 'Z') || (final >= 'a' && final <= 'z'))) {
         // ss3
         code = esc_decode_ss3(final);

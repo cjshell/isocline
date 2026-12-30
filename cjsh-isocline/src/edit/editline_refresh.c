@@ -271,9 +271,31 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     ssize_t promptw, cpromptw;
     edit_get_prompt_width(env, eb, false, &promptw, &cpromptw);
 
+    // The shell and its highlighter must see only editable text.
+    stringbuf_t* decorated = NULL;
+    ssize_t prefix_len = 0;
+    ssize_t suffix_len = 0;
+    if (eb->display_prefix != NULL || eb->display_suffix != NULL) {
+        decorated = sbuf_new(env->mem);
+        if (decorated != NULL) {
+            prefix_len = sbuf_append(decorated, eb->display_prefix);
+            if (sbuf_append(decorated, sbuf_string(eb->input)) !=
+                prefix_len + sbuf_len(eb->input)) {
+                sbuf_free(decorated);
+                decorated = NULL;
+                prefix_len = 0;
+            } else {
+                const ssize_t end = sbuf_len(decorated);
+                suffix_len = sbuf_append(decorated, eb->display_suffix) - end;
+            }
+        }
+    }
+    stringbuf_t* display = decorated != NULL ? decorated : eb->input;
+    const ssize_t display_pos = eb->pos + prefix_len;
     const ssize_t hint_len =
-        sbuf_len(eb->hint) > 0 ? sbuf_insert_at(eb->input, sbuf_string(eb->hint), eb->pos) - eb->pos
-                               : 0;
+        sbuf_len(eb->hint) > 0
+            ? sbuf_insert_at(display, sbuf_string(eb->hint), display_pos) - display_pos
+            : 0;
 
     const bool menu_active = (sbuf_len(eb->extra) > 0);
     ssize_t menu_status_pos = -1;
@@ -293,8 +315,8 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     ssize_t indent_target = compute_continuation_indent_target(env, promptw);
     int layout_adjustments = 0;
     ssize_t cursor_row_for_display = 0;
-    ssize_t logical_line_count = count_logical_lines(eb->input);
-    ssize_t cursor_logical_line = logical_line_at_pos(eb->input, eb->pos);
+    ssize_t logical_line_count = count_logical_lines(display);
+    ssize_t cursor_logical_line = logical_line_at_pos(display, display_pos);
     ssize_t cursor_line_for_display = 0;
     const ssize_t visible_termh = edit_available_terminal_rows(env, eb);
     const ssize_t scrollbar_margin =
@@ -311,8 +333,8 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
 
     while (true) {
         rc = (rowcol_t){0};
-        rows_input = sbuf_get_rc_at_pos(eb->input, eb->inputw, promptw, cpromptw,
-                                        env->line_wrap_marker_width, eb->pos, &rc);
+        rows_input = sbuf_get_rc_at_pos(display, eb->inputw, promptw, cpromptw,
+                                        env->line_wrap_marker_width, display_pos, &rc);
 
         rows = rows_input + rows_extra;
         cursor_row_for_display = (eb->force_linear_line_numbers ? -1 : rc.row);
@@ -382,19 +404,26 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         ssize_t end = -1;
         if (!env->no_highlight && env->highlighter != NULL) {
             if (first_input_row > 0) {
-                begin = sbuf_get_pos_at_rc(eb->input, eb->inputw, promptw, cpromptw,
+                begin = sbuf_get_pos_at_rc(display, eb->inputw, promptw, cpromptw,
                                            env->line_wrap_marker_width, first_input_row, 0);
             }
             if (last_input_row + 1 < rows_input) {
-                end = sbuf_get_pos_at_rc(eb->input, eb->inputw, promptw, cpromptw,
+                end = sbuf_get_pos_at_rc(display, eb->inputw, promptw, cpromptw,
                                          env->line_wrap_marker_width, last_input_row + 1, 0);
             }
         }
         // Layout includes the hint. The shell reads only the editable text.
         if (hint_len > 0) {
-            sbuf_delete_at(eb->input, eb->pos, hint_len);
-            begin = input_offset_without_hint(begin, eb->pos, hint_len);
-            end = input_offset_without_hint(end, eb->pos, hint_len);
+            sbuf_delete_at(display, display_pos, hint_len);
+            begin = input_offset_without_hint(begin, display_pos, hint_len);
+            end = input_offset_without_hint(end, display_pos, hint_len);
+        }
+        if (decorated != NULL) {
+            const ssize_t suffix_pos = prefix_len + sbuf_len(eb->input);
+            begin = input_offset_without_hint(begin, suffix_pos, suffix_len);
+            end = input_offset_without_hint(end, suffix_pos, suffix_len);
+            begin = input_offset_without_hint(begin, 0, prefix_len);
+            end = input_offset_without_hint(end, 0, prefix_len);
         }
         highlight(env->mem, env->bbcode, sbuf_string(eb->input), eb->attrs,
                   (env->no_highlight ? NULL : env->highlighter), env->highlighter_arg, begin, end);
@@ -403,9 +432,14 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
                 sbuf_string(eb->input), eb->attrs, eb->pos, ic_env_get_match_braces(env),
                 bbcode_style(env->bbcode, "ic-bracematch"), bbcode_style(env->bbcode, "ic-error"));
         }
+        if (decorated != NULL) {
+            attrbuf_insert_at(eb->attrs, 0, prefix_len, attr_none());
+            attrbuf_insert_at(eb->attrs, prefix_len + sbuf_len(eb->input), suffix_len, attr_none());
+        }
         if (hint_len > 0) {
-            (void)sbuf_insert_at(eb->input, sbuf_string(eb->hint), eb->pos);
-            attrbuf_insert_at(eb->attrs, eb->pos, hint_len, bbcode_style(env->bbcode, "ic-hint"));
+            (void)sbuf_insert_at(display, sbuf_string(eb->hint), display_pos);
+            attrbuf_insert_at(eb->attrs, display_pos, hint_len,
+                              bbcode_style(env->bbcode, "ic-hint"));
         }
     }
     const ssize_t view_rows = viewport.input_row_count + viewport.extra_row_count;
@@ -450,7 +484,7 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
 
     // Render the input viewport and then any helper/menu rows. These regions are intentionally
     // non-contiguous in the logical layout when input rows above or below the cursor are hidden.
-    edit_refresh_rows(env, eb, eb->input, eb->attrs, promptw, cpromptw, false, first_input_row,
+    edit_refresh_rows(env, eb, display, eb->attrs, promptw, cpromptw, false, first_input_row,
                       last_input_row, viewport.extra_row_count > 0, cursor_row_for_display,
                       cursor_line_for_display);
     if (visible_extra_rows > 0) {
@@ -485,9 +519,9 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         actual_prompt_width = promptw;
     } else if (line_numbers_enabled(env)) {
         bool cursor_row_is_continuation = false;
-        ssize_t input_len = sbuf_len(eb->input);
+        ssize_t input_len = sbuf_len(display);
         if (rc.row_start > 0 && rc.row_start <= input_len) {
-            cursor_row_is_continuation = (sbuf_char_at(eb->input, rc.row_start - 1) != '\n');
+            cursor_row_is_continuation = (sbuf_char_at(display, rc.row_start - 1) != '\n');
         }
 
         actual_prompt_width = indent_target;
@@ -513,8 +547,9 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
 
     (void)term_set_buffer_mode(env->term, bmode);
 
-    // restore input by removing the hint
-    sbuf_delete_at(eb->input, eb->pos, hint_len);
+    // Restore the editable input after rendering.
+    sbuf_delete_at(display, display_pos, hint_len);
+    sbuf_free(decorated);
     sbuf_delete_at(eb->extra, 0, sbuf_len(eb->hint_help));
     attrbuf_clear(eb->attrs);
     attrbuf_clear(eb->attrs_extra);
@@ -619,13 +654,19 @@ static void edit_flush_notifications(ic_env_t* env, editor_t* eb) {
     }
 }
 
-static void edit_process_readline_event(ic_env_t* env) {
+static bool edit_process_readline_event(ic_env_t* env) {
     if (env->readline_event_pending) {
         env->readline_event_pending = false;
         if (env->readline_event_callback != NULL) {
             env->readline_event_callback(env->readline_event_arg);
         }
+        if (env->editor_callback != NULL &&
+            env->editor_callback(IC_EDITOR_WAKE, KEY_NONE, env->editor_arg)) {
+            tty_defer_prepended_input(env->tty);
+            return true;
+        }
     }
+    return false;
 }
 
 static void edit_clear_screen(ic_env_t* env, editor_t* eb) {

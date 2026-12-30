@@ -71,9 +71,18 @@ static void edit_vi_clamp_normal_cursor(editor_t* eb) {
     }
 }
 
+static void edit_vi_set_mode(ic_env_t* env, editor_t* eb, ic_vi_mode_t mode) {
+    if (eb->vi_mode != mode) {
+        eb->vi_mode = mode;
+        if (env->editor_callback != NULL) {
+            (void)env->editor_callback(IC_EDITOR_KEYMAP, KEY_NONE, env->editor_arg);
+        }
+    }
+}
+
 static void edit_vi_enter_insert(ic_env_t* env, editor_t* eb) {
     edit_vi_reset_pending(eb);
-    eb->vi_mode = IC_VI_MODE_INSERT;
+    edit_vi_set_mode(env, eb, IC_VI_MODE_INSERT);
     edit_refresh_hint(env, eb);
 }
 
@@ -83,7 +92,7 @@ static void edit_vi_enter_normal(ic_env_t* env, editor_t* eb) {
     sbuf_clear(eb->hint_help);
     completions_clear(env->completions);
     edit_clear_history_preview(eb);
-    eb->vi_mode = IC_VI_MODE_NORMAL;
+    edit_vi_set_mode(env, eb, IC_VI_MODE_NORMAL);
     ssize_t line_start = 0;
     ssize_t line_end = 0;
     if (edit_get_line_bounds(eb, &line_start, &line_end) && eb->pos > line_start) {
@@ -755,7 +764,7 @@ static bool edit_vi_handle_key(ic_env_t* env, editor_t* eb, code_t c) {
     if (c == IC_KEY_PASTE_START) {
         // Switch to insert mode so pasted bytes are never executed as Vi commands.
         edit_vi_reset_pending(eb);
-        eb->vi_mode = IC_VI_MODE_INSERT;
+        edit_vi_set_mode(env, eb, IC_VI_MODE_INSERT);
         return false;
     }
     if (eb->vi_pending_op == 0 && eb->vi_pending_find == 0 && !eb->vi_waiting_replace &&

@@ -80,6 +80,8 @@ struct ic_env_s {
     void* highlighter_arg;            // user state for the highlighter.
     ic_unhandled_key_fun_t* unhandled_key_handler;  // callback for unhandled keys
     void* unhandled_key_arg;                        // user state for unhandled key handler
+    ic_editor_fun_t* editor_callback;
+    void* editor_arg;
     ic_readline_event_fun_t* readline_event_callback;
     void* readline_event_arg;
     bool readline_event_pending;                       // deferred while a nested menu is open

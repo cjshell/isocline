@@ -66,12 +66,18 @@ ic_private void tty_free(tty_t* tty);
 ic_private bool tty_is_utf8(const tty_t* tty);
 ic_private bool tty_is_raw_enabled(const tty_t* tty);
 ic_private bool tty_input_pending(const tty_t* tty);
+ic_private size_t tty_pending_bytes(const tty_t* tty);
 ic_private bool tty_lost_terminal(const tty_t* tty);
 ic_private bool tty_start_raw(tty_t* tty);
 ic_private void tty_end_raw(tty_t* tty);
 ic_private code_t tty_read(tty_t* tty);
 ic_private bool tty_read_timeout(tty_t* tty, long timeout_ms, code_t* c);
+ic_private code_t tty_editor_key(const tty_t* tty, code_t key);
 ic_private unsigned long tty_key_serial(const tty_t* tty);
+ic_private bool tty_monitor_fd(tty_t* tty, int fd, bool enabled);
+ic_private int tty_take_ready_fd(tty_t* tty, short* events);
+ic_private void tty_capture_keys(tty_t* tty, bool enable);
+ic_private const char* tty_key_bytes(const tty_t* tty, size_t* length);
 // Return true once after SIGCONT asked for a redraw at the same terminal size.
 ic_private bool tty_take_redraw_request(tty_t* tty);
 ic_private bool tty_capture_pending_raw(tty_t* tty, stringbuf_t* out);
@@ -82,6 +88,9 @@ ic_private void tty_adopt_external_modes(tty_t* tty);
 // The queue survives a readline boundary so bytes following Return are available
 // to the next readline cycle.
 ic_private bool tty_replay_typeahead(tty_t* tty, const uint8_t* data, size_t length);
+ic_private bool tty_prepend_input(tty_t* tty, const uint8_t* data, size_t length);
+ic_private void tty_defer_prepended_input(tty_t* tty);
+ic_private size_t tty_prepended_count(const tty_t* tty);
 ic_private bool tty_discard_pushback(tty_t* tty);
 ic_private void tty_clear_typeahead_replay(tty_t* tty);
 ic_private ssize_t tty_typeahead_replay_count(const tty_t* tty);

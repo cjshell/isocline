@@ -122,12 +122,15 @@ typedef struct edit_highlight_cache_entry_s {
 #define EDIT_HIGHLIGHT_CACHE_MAX (128)
 
 typedef struct editor_s {
-    stringbuf_t* input;                   // current user input
-    stringbuf_t* extra;                   // extra displayed info (for completion menu etc)
-    stringbuf_t* status;                  // transient status message below the prompt
-    stringbuf_t* status_shortcuts;        // shortcuts for the prompt
-    stringbuf_t* mouse_status;            // mouse status for the prompt and menus
-    stringbuf_t* hint;                    // hint displayed as part of the input
+    stringbuf_t* input;             // current user input
+    stringbuf_t* extra;             // extra displayed info (for completion menu etc)
+    stringbuf_t* status;            // transient status message below the prompt
+    stringbuf_t* status_shortcuts;  // shortcuts for the prompt
+    stringbuf_t* mouse_status;      // mouse status for the prompt and menus
+    stringbuf_t* hint;              // hint displayed as part of the input
+    char* display_prefix;
+    char* display_suffix;
+    size_t pending_input;
     stringbuf_t* hint_help;               // help for a hint.
     stringbuf_t* history_prefix;          // cached prefix before history navigation
     history_snapshot_t history_snapshot;  // shared by repeated Up/Down navigation
@@ -164,6 +167,7 @@ typedef struct editor_s {
     bool clear_to_end_on_refresh;
     bool history_prefix_active;      // whether prefix-prioritized history is active
     bool request_submit;             // request submission of current line
+    bool request_interrupt;          // cancel the innermost edit
     bool force_linear_line_numbers;  // final render should drop relative numbering styling
     bool status_message_refresh_pending;
     int64_t last_activity_ms;            // last non-resize input, including input handled by menus
@@ -589,7 +593,7 @@ static bool edit_run_prompt_refresh(ic_env_t* env, editor_t* eb) {
 // Menus run nested input loops, so they must share the editor's idle deadline instead of
 // blocking indefinitely. A false return tells the menu to cancel and return to the main loop,
 // which then completes the readline with an idle disposition.
-static void edit_process_readline_event(ic_env_t* env);
+static bool edit_process_readline_event(ic_env_t* env);
 
 static bool edit_menu_read_key(ic_env_t* env, editor_t* eb, code_t* code) {
     // A nested menu owns its redraws. The main loop rules for deferral and status stop here.

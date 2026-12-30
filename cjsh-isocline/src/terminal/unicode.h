@@ -51,6 +51,8 @@ bool unicode_is_valid_codepoint(unicode_codepoint_t codepoint);
 // Character width and properties
 int unicode_codepoint_width(unicode_codepoint_t codepoint);
 bool unicode_is_control_codepoint(unicode_codepoint_t codepoint);
+// Return the display width of a direction control. Write the glyph if out is not NULL.
+ssize_t unicode_bidi_glyph(unicode_codepoint_t codepoint, char* out);
 
 // Display width calculation
 // Calculates the display width of a UTF-8 string with ANSI escape sequences

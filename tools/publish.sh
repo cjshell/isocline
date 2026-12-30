@@ -9,13 +9,8 @@ repo=cjshell/isocline
 gh auth setup-git
 
 sync_branch=""
-if [[ -n $(git ls-remote --tags origin "refs/tags/$TAG") ]]; then
-    git fetch --no-tags origin "refs/tags/$TAG"
-    [[ $(git rev-parse 'FETCH_HEAD^{tree}') == "$TESTED_TREE" ]] || {
-        echo "The release tag points to a different tree." >&2
-        exit 1
-    }
-else
+remote_tag=$(git ls-remote --tags origin "refs/tags/$TAG")
+if [[ -z $remote_tag ]]; then
     comparison=$(gh api "repos/cjshell/cjsh/compare/$previous...$source_commit" --jq .status)
     git config user.name 'github-actions[bot]'
     git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -30,6 +25,14 @@ else
     fi
     git push --atomic origin "${refs[@]}"
 fi
+
+# A push from HEAD does not create a local tag.
+git fetch --no-tags origin "refs/tags/$TAG"
+release_commit=$(git rev-parse 'FETCH_HEAD^{commit}')
+[[ $(git rev-parse "$release_commit^{tree}") == "$TESTED_TREE" ]] || {
+    echo "The release tag points to a different tree." >&2
+    exit 1
+}
 
 if [[ -n $sync_branch ]]; then
     existing_pr=$(gh pr list -R "$repo" --head "$sync_branch" --state open --json number --jq '.[0].number // empty')
@@ -50,7 +53,7 @@ if [[ $release == false ]]; then
 fi
 
 archive="isocline-$TAG-source.tar.gz"
-git archive --format=tar.gz --prefix="isocline-$TAG/" -o "$archive" "$TAG"
+git archive --format=tar.gz --prefix="isocline-$TAG/" -o "$archive" "$release_commit"
 
 if [[ -z $release ]]; then
     notes=$(cat <<EOF

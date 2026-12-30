@@ -72,6 +72,7 @@ struct term_s {
     ssize_t height;             // screen row height
     ssize_t raw_enabled;        // is raw mode active? counted by start/end pairs
     bool nocolor;               // show colors?
+    bool palette_pending;       // query the palette when the host first enables color
     bool silent;                // enable beep?
     attr_t attr;                // current text attributes
     palette_t palette;          // color support
@@ -406,7 +407,7 @@ static void term_check_flush(term_t* term, bool contains_nl) {
     }
 }
 
-static void term_init_raw(term_t* term);
+static void term_update_ansi16(term_t* term);
 
 ic_private term_t* term_new(alloc_t* mem, tty_t* tty, bool nocolor, bool silent, int fd_out) {
     term_t* term = mem_zalloc_tp(mem, term_t);
@@ -496,8 +497,11 @@ ic_private term_t* term_new(alloc_t* mem, tty_t* tty, bool nocolor, bool silent,
         (void)ic_atoz(env_lines, &term->height);
     }
 
-    if (term_is_interactive(term)) {
-        term_init_raw(term);
+    // RGB matching in 256-color mode uses only entries 16 through 255.
+    if (term->nocolor) {
+        term->palette_pending = true;
+    } else if (term->palette == ANSI8 || term->palette == ANSI16) {
+        term_update_ansi16(term);
     }
     (void)term_update_dim(term);
     if (term_is_interactive(term)) {
@@ -534,6 +538,10 @@ ic_private bool term_enable_beep(term_t* term, bool enable) {
 ic_private bool term_enable_color(term_t* term, bool enable) {
     bool prev = !term->nocolor;
     term->nocolor = !enable;
+    if (enable && term->palette_pending) {
+        term->palette_pending = false;
+        term_update_ansi16(term);
+    }
     return prev;
 }
 
@@ -862,8 +870,9 @@ static void term_update_ansi16(term_t* term) {
 // this seems to be unreliable on some systems (Ubuntu+Gnome terminal) so only
 // enable when known ok.
 #if __APPLE__
-    // otherwise use OSC 4 escape sequence query
-    if (tty_start_raw(term->tty)) {
+    // A host can enable color while the editor already uses raw mode.
+    const bool was_raw = tty_is_raw_enabled(term->tty);
+    if (was_raw || tty_start_raw(term->tty)) {
         for (ssize_t i = 0; i < 16; i++) {
             uint32_t color;
             if (!term_esc_query_color_raw(term, i, &color)) {
@@ -872,13 +881,9 @@ static void term_update_ansi16(term_t* term) {
             debug_msg("term ansi color %zd: 0x%06x\n", i, color);
             ansi256[i] = color;
         }
-        tty_end_raw(term->tty);
+        if (!was_raw) {
+            tty_end_raw(term->tty);
+        }
     }
 #endif
-}
-
-static void term_init_raw(term_t* term) {
-    if (term->palette < ANSIRGB) {
-        term_update_ansi16(term);
-    }
 }

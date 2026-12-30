@@ -46,16 +46,30 @@ class WorkflowTests(unittest.TestCase):
     def test_publish_workflow_contract(self):
         publish = (WORKFLOWS / "publish.yml").read_text(encoding="utf-8")
         self.assertIn("branches: ['publish/v*']", publish)
-        self.assertIn("tools/prepare-release.sh", publish)
+        self.assertIn("tools/prepare-mirror.sh", publish)
         self.assertIn("tools/test.sh", publish)
         self.assertIn("tools/publish.sh", publish)
-        self.assertIn("pull-requests: write", publish)
+        self.assertNotIn("pull-requests: write", publish)
         self.assertIn("concurrency:", publish)
 
         publish_script = (ROOT / "tools/publish.sh").read_text(encoding="utf-8")
         self.assertNotIn("HEAD:refs/heads/main", publish_script)
-        self.assertIn("HEAD:refs/heads/$sync_branch", publish_script)
-        self.assertIn("gh pr create", publish_script)
+        self.assertNotIn("refs/heads/", publish_script)
+        self.assertNotIn("gh pr ", publish_script)
+        self.assertIn("HEAD:refs/tags/$TAG", publish_script)
+
+    def test_mirror_checks_before_merge(self):
+        ci = (WORKFLOWS / "ci.yml").read_text()
+        self.assertIn("'sync/cjsh-*'", ci)
+        merge = ci.split("\n  merge-mirror:\n")[1]
+        for job in ("verify-mirror-and-lint", "docs", "linux-gcc", "linux-clang-sanitizers",
+                    "linux-musl", "macos-arm64", "propose-mirror"):
+            self.assertIn(job, merge.split("runs-on:")[0])
+        self.assertIn("ref: main", merge)
+        self.assertIn("bash tools/prepare-mirror.sh master", merge)
+        self.assertIn("git write-tree", merge)
+        self.assertIn('sha="$GITHUB_SHA"', merge)
+        self.assertIn("merge_method=squash", merge)
 
     def test_publish_archives_the_remote_tag_without_a_local_tag(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -90,7 +104,7 @@ class WorkflowTests(unittest.TestCase):
 
             # Keep Git and the archive real. Replace the upstream import and GitHub API.
             (repo / "tools").mkdir()
-            (repo / "tools/prepare-release.sh").touch()
+            (repo / "tools/prepare-mirror.sh").touch()
             (repo / "gh").write_text("#!/bin/sh\nexit 0\n")
             (repo / "gh").chmod(0o755)
             (repo / "isocline.h").write_text("tested header")
@@ -120,6 +134,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("mkdocs build --strict --config-file docs/mkdocs.yml", docs)
         self.assertIn("tests/docs/check.py", docs)
         self.assertIn("mkdocs gh-deploy", docs)
+        self.assertIn("releases/latest", docs)
+        self.assertIn('git restore --source="refs/tags/$tag"', docs)
 
 
 if __name__ == "__main__":

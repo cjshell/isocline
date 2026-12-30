@@ -11,7 +11,8 @@ This repository packages and distributes `cjsh-isocline` as a standalone C11 lib
 
 Do not edit files under `cjsh-isocline/` directly in this repository.
 CI verifies that `HEAD:cjsh-isocline` matches the commit recorded in `CJSH_COMMIT` from `cjshell/cjsh`.
-Submit editor bug fixes and feature changes to `cjshell/cjsh`. The next stable release mirrors them here automatically.
+Submit editor fixes and features to `cjshell/cjsh`. Each change to `cjsh-isocline/` on `master` starts a mirror update.
+CI tests the update and verifies it against current sources before it merges the pull request.
 
 ## Tooling
 
@@ -70,4 +71,5 @@ python3 tests/docs/check.py
 ## Release automation
 
 Maintainers can run the [Publish Isocline](.github/workflows/publish.yml) workflow manually with any published stable `cjshell/cjsh` tag (`vX.Y.Z`).
-The workflow mirrors `cjsh-isocline/`, updates `CJSH_COMMIT` and `VERSION`, and regenerates `isocline.h`. It then tests both formats on Linux and macOS, publishes the release assets with `SHA256SUMS`, and deploys updated documentation.
+The workflow builds the tagged editor in a separate checkout. It tests both formats on Linux and macOS before it publishes the assets and `SHA256SUMS`.
+The API reference uses the latest stable release. Publishing an older tag leaves `main` unchanged.

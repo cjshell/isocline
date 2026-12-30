@@ -57,7 +57,7 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          bash tools/prepare-release.sh "$TAG"
+          bash tools/prepare-mirror.sh "$TAG"
           echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
       - run: bash tools/test.sh
 
@@ -66,9 +66,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      actions: write
       contents: write
-      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,9 +89,7 @@ jobs:
           fi
 
   docs:
-    needs: [prepare, publish]
+    needs: publish
     permissions:
       contents: write
     uses: ./.github/workflows/deploy-docs.yml
-    with:
-      source_ref: ${{ needs.prepare.outputs.tag }}

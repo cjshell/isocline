@@ -88,4 +88,5 @@ This fork powers [CJ's Shell](https://github.com/cjshell/cjsh) and adds multilin
 ## Release policy
 
 Each stable release of `cjshell/isocline` matches the corresponding `cjshell/cjsh` release tag.
-All editor source changes happen in [cjshell/cjsh](https://github.com/cjshell/cjsh) and mirror into this repository on release.
+The `main` branch mirrors editor changes from [cjshell/cjsh](https://github.com/cjshell/cjsh) after the standalone tests pass.
+The published API reference describes the latest stable release.

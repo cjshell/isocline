@@ -152,7 +152,7 @@ static const char* help_initial =
 #ifndef __APPLE__
     "         │    ctrl-left   │  ctrl-right   │\n"
 #else
-    "         │     alt-left   │   alt-right   │\n"
+    "         │   shift-left   │  shift-right  │\n"
 #endif
     "         │        ┌───────┼──────┐        │    ctrl-r   : search history\n"
     "         ▼        ▼       ▼      ▼        ▼    tab      : complete word\n"

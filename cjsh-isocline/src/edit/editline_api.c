@@ -234,7 +234,7 @@ ic_public bool ic_resume_readline_terminal(void) {
     }
 
     editor_t* eb = env->current_editor;
-    tty_adopt_external_modes(env->tty);
+    tty_adopt_external_modes(env->tty, true);
     if (!tty_start_raw(env->tty)) {
         return false;
     }

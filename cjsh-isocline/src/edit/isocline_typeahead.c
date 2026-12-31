@@ -343,12 +343,16 @@ ic_public void ic_prepare_terminal_for_command(void) {
 }
 
 ic_public void ic_recover_terminal(void) {
+    ic_recover_terminal_ex(true);
+}
+
+ic_public void ic_recover_terminal_ex(bool restore_echo) {
     ic_env_t* env = ic_get_env();
     if (env == NULL || env->tty == NULL) {
         return;
     }
     (void)ic_typeahead_capture_available_input();
-    tty_adopt_external_modes(env->tty);
+    tty_adopt_external_modes(env->tty, restore_echo);
     tty_enable_typeahead_capture_mode(env->tty, false);
 }
 

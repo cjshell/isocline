@@ -554,6 +554,12 @@ void ic_prepare_terminal_for_command(void);
 /// next prompt. Call after reclaiming terminal ownership and before prompt hooks.
 void ic_recover_terminal(void);
 
+/// Use false to retain the foreground command's echo setting in canonical mode.
+void ic_recover_terminal_ex(bool restore_echo);
+
+/// Return true if the line editor reads prompt markup.
+bool ic_uses_editor(void);
+
 /// An item displayed by ic_show_menu().
 typedef struct ic_menu_item_s {
     /// Primary text displayed for the item. Must not be NULL or empty.
@@ -2798,7 +2804,7 @@ ic_private bool tty_take_redraw_request(tty_t* tty);
 ic_private bool tty_capture_pending_raw(tty_t* tty, stringbuf_t* out);
 // Preserve the distinction between Return and Ctrl+J while readline is idle.
 ic_private void tty_enable_typeahead_capture_mode(tty_t* tty, bool enable);
-ic_private void tty_adopt_external_modes(tty_t* tty);
+ic_private void tty_adopt_external_modes(tty_t* tty, bool restore_echo);
 // Queue raw typeahead bytes independently from the small parser pushback buffer.
 // The queue survives a readline boundary so bytes following Return are available
 // to the next readline cycle.
@@ -19751,7 +19757,7 @@ ic_public bool ic_resume_readline_terminal(void) {
     }
 
     editor_t* eb = env->current_editor;
-    tty_adopt_external_modes(env->tty);
+    tty_adopt_external_modes(env->tty, true);
     if (!tty_start_raw(env->tty)) {
         return false;
     }
@@ -27688,6 +27694,11 @@ ic_public char* ic_readline(const char* prompt_text, const char* inline_right_te
     return ic_readline_with_status(prompt_text, inline_right_text, initial_input).input;
 }
 
+ic_public bool ic_uses_editor(void) {
+    const ic_env_t* env = ic_get_env();
+    return env != NULL && !env->noedit;
+}
+
 ic_public bool ic_async_stop(void) {
     ic_env_t* env = ic_get_env_if_initialized();
     return env != NULL && env->tty != NULL && tty_code_pushback(env->tty, KEY_EVENT_INTERRUPT);
@@ -28517,12 +28528,16 @@ ic_public void ic_prepare_terminal_for_command(void) {
 }
 
 ic_public void ic_recover_terminal(void) {
+    ic_recover_terminal_ex(true);
+}
+
+ic_public void ic_recover_terminal_ex(bool restore_echo) {
     ic_env_t* env = ic_get_env();
     if (env == NULL || env->tty == NULL) {
         return;
     }
     (void)ic_typeahead_capture_available_input();
-    tty_adopt_external_modes(env->tty);
+    tty_adopt_external_modes(env->tty, restore_echo);
     tty_enable_typeahead_capture_mode(env->tty, false);
 }
 
@@ -32699,7 +32714,7 @@ static void tty_derive_modes(tty_t* tty) {
     tty->raw_ios.c_cc[VMIN] = 1;
 }
 
-ic_private void tty_adopt_external_modes(tty_t* tty) {
+ic_private void tty_adopt_external_modes(tty_t* tty, bool restore_echo) {
     // Only adopt settings while commands own the modes. Editor/capture modes
     // are implementation details and must never become the external baseline.
     if (tty == NULL || tty->raw_enabled || tty->typeahead_capture_mode) {
@@ -32715,9 +32730,10 @@ ic_private void tty_adopt_external_modes(tty_t* tty) {
     if ((modes.c_lflag & ICANON) == 0) {
         modes = tty->orig_ios;
     }
-    // Echo is always restored for external reads and prompt hooks. The editor
-    // independently owns its input mappings, output processing and key bindings.
-    modes.c_lflag |= ECHO;
+    // The caller can retain an intentional change to echo in canonical mode.
+    if (restore_echo) {
+        modes.c_lflag |= ECHO;
+    }
 #ifdef FLUSHO
     modes.c_lflag &= ~(tcflag_t)FLUSHO;
 #endif

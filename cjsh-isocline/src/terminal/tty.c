@@ -1361,7 +1361,7 @@ static void tty_derive_modes(tty_t* tty) {
     tty->raw_ios.c_cc[VMIN] = 1;
 }
 
-ic_private void tty_adopt_external_modes(tty_t* tty) {
+ic_private void tty_adopt_external_modes(tty_t* tty, bool restore_echo) {
     // Only adopt settings while commands own the modes. Editor/capture modes
     // are implementation details and must never become the external baseline.
     if (tty == NULL || tty->raw_enabled || tty->typeahead_capture_mode) {
@@ -1377,9 +1377,10 @@ ic_private void tty_adopt_external_modes(tty_t* tty) {
     if ((modes.c_lflag & ICANON) == 0) {
         modes = tty->orig_ios;
     }
-    // Echo is always restored for external reads and prompt hooks. The editor
-    // independently owns its input mappings, output processing and key bindings.
-    modes.c_lflag |= ECHO;
+    // The caller can retain an intentional change to echo in canonical mode.
+    if (restore_echo) {
+        modes.c_lflag |= ECHO;
+    }
 #ifdef FLUSHO
     modes.c_lflag &= ~(tcflag_t)FLUSHO;
 #endif

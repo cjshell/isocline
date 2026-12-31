@@ -2555,6 +2555,11 @@ typedef struct rowcol_s {
     bool last_on_row;
 } rowcol_t;
 
+// A wrap marker must leave room for one double-width character.
+static inline ssize_t str_wrap_marker_width(ssize_t columns, ssize_t marker_width) {
+    return (columns > 0 && columns - marker_width < 2 ? 0 : marker_width);
+}
+
 // find row/col position
 ic_private ssize_t sbuf_get_pos_at_rc(stringbuf_t* sbuf, ssize_t termw, ssize_t promptw,
                                       ssize_t cpromptw, ssize_t wrap_marker_width, ssize_t row,
@@ -2566,7 +2571,8 @@ ic_private ssize_t sbuf_get_rc_at_pos(stringbuf_t* sbuf, ssize_t termw, ssize_t 
 
 ic_private ssize_t sbuf_get_wrapped_rc_at_pos(stringbuf_t* sbuf, ssize_t termw, ssize_t newtermw,
                                               ssize_t promptw, ssize_t cpromptw,
-                                              ssize_t wrap_marker_width, ssize_t pos, rowcol_t* rc);
+                                              ssize_t wrap_marker_width, ssize_t prompt_padding,
+                                              ssize_t pos, rowcol_t* rc);
 
 // row iteration
 typedef bool(row_fun_t)(const char* s, ssize_t row, ssize_t row_start, ssize_t row_len,
@@ -7319,7 +7325,7 @@ typedef struct editor_s {
         force_prompt_text_visible;  // temporarily prevent prompt replacement (e.g., search prompts)
     const char* inline_right_text;  // inline right-aligned text on input line
     ssize_t inline_right_width;     // cached width of inline right text
-    ssize_t line_number_column_width;  // cached total prefix width when line numbers are shown
+    ssize_t line_number_column_width;  // width of the widest line number and separator
     char* rendered_hint_snapshot;      // most recent hint text that was rendered on screen
     ssize_t last_screen_cursor_row;    // absolute cursor row, kept current across redraws
     ssize_t last_screen_cursor_col;    // absolute cursor column, kept current across redraws
@@ -7384,7 +7390,7 @@ static bool prompt_line_should_use_line_numbers(const ic_env_t* env, const edito
 
     ic_prompt_line_replacement_state_t predicate = {
         .replace_prompt_line_with_line_number = env->replace_prompt_line_with_line_number,
-        .prompt_has_prefix_lines = (eb->prompt_prefix_lines > 0),
+        .prompt_has_prefix_lines = (eb->prompt_prefix_text != NULL),
         .prompt_begins_with_newline = eb->prompt_begins_with_newline,
         .line_numbers_enabled = line_numbers_enabled(env),
         .input_has_content = (eb->input != NULL && sbuf_len(eb->input) > 0),
@@ -7915,26 +7921,41 @@ static bool editor_pos_is_at_end(editor_t* eb) {
 /* Prompt width, row and column positioning, and mouse clicks in the input.
    This file is included in editline.c. */
 
-static ssize_t compute_continuation_indent_target(ic_env_t* env, ssize_t promptw) {
+// Keep room for a double-width character and the wrap marker on each editable row.
+static bool edit_prefix_fits(const ic_env_t* env, ssize_t columns, ssize_t width) {
+    return width == 0 || width <= columns - env->line_wrap_marker_width - 2;
+}
+
+static ssize_t edit_primary_prompt_width(ic_env_t* env, const editor_t* eb) {
+    return bbcode_column_width(env->bbcode, eb->prompt_text) +
+           bbcode_column_width(env->bbcode, env->prompt_marker);
+}
+
+static ssize_t compute_continuation_indent_target(ic_env_t* env, const editor_t* eb,
+                                                  ssize_t promptw) {
     ssize_t cmarkerw = bbcode_column_width(env->bbcode, env->cprompt_marker);
+    if (!edit_prefix_fits(env, eb->termw, cmarkerw)) {
+        cmarkerw = 0;
+    }
     if (env->no_multiline_indent) {
         return cmarkerw;
     }
     return (promptw > cmarkerw ? promptw : cmarkerw);
 }
 
-static ssize_t estimate_line_number_column_width(const editor_t* eb) {
-    ssize_t baseline = (eb->cur_rows > 0 ? eb->cur_rows : 1);
-    ssize_t digits = 0;
-    ssize_t value = baseline;
-    while (value > 0) {
-        digits++;
-        value /= 10;
+static ssize_t edit_line_number_width(ssize_t line_count, ssize_t cursor_line, bool relative) {
+    ssize_t largest = line_count;
+    if (relative && cursor_line >= 0) {
+        // The current line keeps its absolute number.
+        const ssize_t below = line_count - cursor_line - 1;
+        largest = (cursor_line + 1 > below ? cursor_line + 1 : below);
     }
-    if (digits == 0) {
-        digits = 1;
+    ssize_t width = 3;  // One digit and "| ".
+    while (largest >= 10) {
+        width++;
+        largest /= 10;
     }
-    return digits + 2;  // account for "| " separator
+    return width;
 }
 
 static void edit_get_prompt_width(ic_env_t* env, editor_t* eb, bool in_extra, ssize_t* promptw,
@@ -7943,17 +7964,17 @@ static void edit_get_prompt_width(ic_env_t* env, editor_t* eb, bool in_extra, ss
         *promptw = 0;
         *cpromptw = 0;
     } else {
-        ssize_t textw = bbcode_column_width(env->bbcode, eb->prompt_text);
-        ssize_t markerw = bbcode_column_width(env->bbcode, env->prompt_marker);
-        ssize_t base_promptw = markerw + textw;
+        const ssize_t width = edit_primary_prompt_width(env, eb);
+        const ssize_t base_promptw = (edit_prefix_fits(env, eb->termw, width) ? width : 0);
 
-        ssize_t indent_target = compute_continuation_indent_target(env, base_promptw);
+        ssize_t indent_target = compute_continuation_indent_target(env, eb, base_promptw);
         ssize_t line_prefix_width = indent_target;
         if (line_numbers_enabled(env)) {
-            ssize_t cached_width =
-                (eb->line_number_column_width > 0 ? eb->line_number_column_width
-                                                  : estimate_line_number_column_width(eb));
-            if (cached_width > line_prefix_width) {
+            ssize_t cached_width = (eb->line_number_column_width > 0
+                                        ? eb->line_number_column_width
+                                        : edit_line_number_width(eb->cur_rows, -1, false));
+            if (cached_width > line_prefix_width &&
+                edit_prefix_fits(env, eb->termw, cached_width)) {
                 line_prefix_width = cached_width;
             }
         }
@@ -8569,75 +8590,137 @@ static bool edit_try_spell_correct_on_enter(ic_env_t* env, editor_t* eb) {
 /* Prompt, line number, and extra block rendering.
    This file is included in editline.c. */
 
-static char* extract_last_prompt_line(alloc_t* mem, const char* prompt_text) {
-    if (prompt_text == NULL) {
-        return mem_strdup(mem, "");
-    }
-
-    const char* last_newline = strrchr(prompt_text, '\n');
-    if (last_newline == NULL) {
-        return mem_strdup(mem, prompt_text);
-    }
-
-    return mem_strdup(mem, last_newline + 1);
+static bool edit_prompt_above_input(ic_env_t* env, const editor_t* eb) {
+    return !edit_prefix_fits(env, eb->termw, edit_primary_prompt_width(env, eb));
 }
 
-static ssize_t print_prompt_prefix_lines(ic_env_t* env, editor_t* eb, const char* prompt_text) {
-    if (env == NULL || eb == NULL) {
+static void edit_append_primary_prompt(ic_env_t* env, const editor_t* eb, stringbuf_t* text) {
+    bbcode_append(env->bbcode, eb->prompt_text, text, NULL);
+    bbcode_append(env->bbcode, env->prompt_marker, text, NULL);
+}
+
+// A double-width character can leave a cell empty when an inline prompt reflows.
+static ssize_t edit_prompt_reflow_padding(ic_env_t* env, const editor_t* eb, ssize_t promptw,
+                                          ssize_t columns) {
+    if (promptw <= columns || eb->replace_prompt_line_with_number) {
         return 0;
     }
-
-    if (eb->prompt_prefix_text != NULL) {
-        mem_free(env->mem, eb->prompt_prefix_text);
-        eb->prompt_prefix_text = NULL;
-    }
-
-    if (prompt_text == NULL) {
+    stringbuf_t* text = sbuf_new(env->mem);
+    if (text == NULL) {
         return 0;
     }
+    edit_append_primary_prompt(env, eb, text);
+    rowcol_t end = {0};
+    (void)sbuf_get_rc_at_pos(text, columns, 0, 0, 0, sbuf_len(text), &end);
+    sbuf_free(text);
+    const ssize_t padding = end.row * columns + end.col - promptw;
+    return (padding > 0 ? padding : 0);
+}
 
-    const char* last_newline = strrchr(prompt_text, '\n');
-    if (last_newline == NULL) {
+// Measure the text that the terminal wraps, including explicit prompt lines and the marker.
+static ssize_t edit_prompt_prefix_rows(ic_env_t* env, const editor_t* eb, bool above_input) {
+    if (eb->prompt_prefix_text == NULL && !above_input) {
         return 0;
     }
-
-    ssize_t prefix_length = to_ssize_t(last_newline - prompt_text + 1);  // +1 to include newline
-    if (prefix_length <= 0) {
+    stringbuf_t* text = sbuf_new(env->mem);
+    if (text == NULL) {
         return 0;
     }
-
-    char* prefix = mem_strndup(env->mem, prompt_text, prefix_length);
-    if (prefix == NULL) {
-        return 0;
+    bbcode_append(env->bbcode, eb->prompt_prefix_text, text, NULL);
+    if (above_input) {
+        edit_append_primary_prompt(env, eb, text);
+        (void)sbuf_append(text, "\n");
     }
+    // The final newline starts the first input row.
+    const ssize_t rows = sbuf_for_each_row(text, eb->termw, 0, 0, 0, NULL, NULL, NULL) - 1;
+    sbuf_free(text);
+    return rows;
+}
 
-    eb->prompt_prefix_text = prefix;
-
-    ic_term_mark_prompt_start(env, false);
-    bbcode_print(env->bbcode, prefix);
-    ic_term_mark_input_start(env);
-
-    ssize_t lines = 0;
-    for (ssize_t i = 0; i < prefix_length; ++i) {
-        if (prefix[i] == '\n') {
-            lines++;
-        }
-    }
-
-    return lines;
+static void edit_print_primary_prompt(ic_env_t* env, const editor_t* eb) {
+    bbcode_style_open(env->bbcode, "ic-prompt");
+    bbcode_print(env->bbcode, eb->prompt_text);
+    bbcode_print(env->bbcode, env->prompt_marker);
+    bbcode_style_close(env->bbcode);
 }
 
 static void redraw_prompt_prefix_lines(ic_env_t* env, editor_t* eb) {
-    if (env == NULL || eb == NULL) {
-        return;
-    }
-    if (eb->prompt_prefix_text == NULL || eb->prompt_prefix_lines <= 0) {
+    const bool above_input = edit_prompt_above_input(env, eb);
+    eb->prompt_prefix_lines = edit_prompt_prefix_rows(env, eb, above_input);
+    if (eb->prompt_prefix_text == NULL && !above_input) {
         return;
     }
     term_start_of_line(env->term);
     ic_term_mark_prompt_start(env, false);
     bbcode_print(env->bbcode, eb->prompt_prefix_text);
+    if (above_input) {
+        edit_print_primary_prompt(env, eb);
+        term_writeln(env->term, "");
+    }
     ic_term_mark_input_start(env);
+}
+
+// Keep the reflowed prefix in place. Its first rows may already be in scrollback.
+static void edit_reflow_prompt(ic_env_t* env, editor_t* eb, bool was_above_input,
+                               ssize_t prompt_cells, ssize_t cursor_row) {
+    const bool above_input = edit_prompt_above_input(env, eb);
+    eb->prompt_prefix_lines = edit_prompt_prefix_rows(env, eb, above_input);
+    if (!was_above_input && !above_input && eb->prompt_prefix_text == NULL) {
+        return;
+    }
+
+    if (eb->view_first_row > 0) {
+        cursor_row = edit_view_cursor_row(eb);
+    }
+    eb->cur_row = eb->view_first_row;
+    term_start_of_line(env->term);
+    if (was_above_input || !above_input) {
+        // A prompt that now fits inline occupies one row at the new width.
+        term_up(env->term, cursor_row + (was_above_input && !above_input ? 1 : 0));
+        return;
+    }
+
+    if (eb->view_first_row > 0 || eb->replace_prompt_line_with_number || prompt_cells == 0) {
+        // The previous viewport did not contain the primary prompt.
+        term_up(env->term, cursor_row);
+        term_clear_line(env->term);
+        ic_term_mark_prompt_start(env, false);
+        edit_print_primary_prompt(env, eb);
+    } else {
+        // Remove only the input that followed the last character of the inline prompt.
+        const ssize_t last = prompt_cells - 1;
+        const ssize_t used = last % eb->termw + 1;
+        const ssize_t rows_below = cursor_row - last / eb->termw;
+        if (rows_below > 0) {
+            term_up(env->term, rows_below - 1);
+            if (used == eb->termw) {
+                // The terminal already moved the input to its own row.
+                ic_term_mark_input_start(env);
+                return;
+            }
+            // Clear any input left at the top if the prompt scrolled beyond the screen.
+            term_clear_line(env->term);
+            term_up(env->term, 1);
+        }
+        if (used < eb->termw) {
+            term_right(env->term, used);
+            term_clear_to_end_of_line(env->term);
+        }
+    }
+    term_writeln(env->term, "");
+    ic_term_mark_input_start(env);
+}
+
+static void edit_set_prompt(ic_env_t* env, editor_t* eb, const char* prompt) {
+    const char* newline = strrchr(prompt, '\n');
+    mem_free(env->mem, eb->prompt_prefix_text);
+    mem_free(env->mem, (void*)eb->prompt_text);
+    eb->prompt_prefix_text =
+        (newline == NULL ? NULL : mem_strndup(env->mem, prompt, newline - prompt + 1));
+    eb->prompt_text = mem_strdup(env->mem, newline == NULL ? prompt : newline + 1);
+    eb->prompt_begins_with_newline = (prompt[0] == '\n');
+    redraw_prompt_prefix_lines(env, eb);
+    eb->replace_prompt_line_with_number = prompt_line_should_use_line_numbers(env, eb);
 }
 
 static void format_line_number_prompt(char* buffer, size_t buffer_size, ssize_t row,
@@ -8652,73 +8735,49 @@ static void format_line_number_prompt(char* buffer, size_t buffer_size, ssize_t 
     (void)snprintf(buffer, buffer_size, "%zd| ", number);
 }
 
-static void edit_write_prompt(ic_env_t* env, editor_t* eb, ssize_t row, bool in_extra,
+static void edit_write_prompt(ic_env_t* env, editor_t* eb, ssize_t row, ssize_t startw,
                               ssize_t cursor_row, ssize_t logical_line, ssize_t cursor_logical_line,
                               bool is_continuation_row) {
-    if (in_extra) {
+    const bool primary = (row == 0 && !eb->replace_prompt_line_with_number);
+    if (primary && startw == 0 && edit_prompt_above_input(env, eb)) {
         return;
     }
     ic_term_mark_prompt_start(env, row > 0 || is_continuation_row);
-    const bool line_numbers_active = line_numbers_enabled(env);
-    const bool row_uses_prompt_text = (row == 0 && !eb->replace_prompt_line_with_number);
-    const bool row_uses_line_numbers =
-        (!in_extra && line_numbers_active && (row > 0 || eb->replace_prompt_line_with_number));
-
-    bbcode_style_open(env->bbcode, "ic-prompt");
-    if (row_uses_prompt_text) {
-        bbcode_print(env->bbcode, eb->prompt_text);
-    } else if (row_uses_line_numbers) {
-        // show line numbers for multiline input (row 0 or continuation rows)
-        bbcode_style_close(env->bbcode);
-
-        ssize_t textw = bbcode_column_width(env->bbcode, eb->prompt_text);
-        ssize_t markerw = bbcode_column_width(env->bbcode, env->prompt_marker);
-        ssize_t promptw = markerw + textw;
-        ssize_t indent_target = compute_continuation_indent_target(env, promptw);
-        ssize_t desired_width =
-            (eb->line_number_column_width > indent_target ? eb->line_number_column_width
-                                                          : indent_target);
-
-        if (!is_continuation_row) {
-            const bool highlight_line = (cursor_row >= 0 && env->highlight_current_line_number &&
-                                         logical_line == cursor_logical_line);
-            const char* style = (highlight_line ? "ic-linenumber-current" : "ic-linenumbers");
-
-            bbcode_style_open(env->bbcode, style);
-
-            char line_number_str[16];
-            format_line_number_prompt(line_number_str, sizeof(line_number_str), logical_line,
-                                      cursor_logical_line, env->relative_line_numbers);
-            ssize_t line_number_width = (ssize_t)strlen(line_number_str);
-            if (line_number_width > desired_width) {
-                desired_width = line_number_width;
-            }
-
-            ssize_t leading_spaces = desired_width - line_number_width;
-            if (leading_spaces > 0) {
-                term_write_repeat(env->term, " ", leading_spaces);
-            }
-
-            bbcode_print(env->bbcode, line_number_str);
-            bbcode_style_close(env->bbcode);
+    if (primary) {
+        edit_print_primary_prompt(env, eb);
+    } else if (line_numbers_enabled(env)) {
+        char number[32];
+        format_line_number_prompt(number, sizeof(number), logical_line, cursor_logical_line,
+                                  env->relative_line_numbers);
+        const ssize_t width = ic_strlen(number);
+        if (is_continuation_row || width > startw) {
+            term_write_repeat(env->term, " ", startw);
         } else {
-            term_write_repeat(env->term, " ", desired_width);
+            const bool highlight = (cursor_row >= 0 && env->highlight_current_line_number &&
+                                    logical_line == cursor_logical_line);
+            bbcode_style_open(env->bbcode, highlight ? "ic-linenumber-current" : "ic-linenumbers");
+            term_write_repeat(env->term, " ", startw - width);
+            bbcode_print(env->bbcode, number);
+            bbcode_style_close(env->bbcode);
         }
-
-        if (desired_width > eb->line_number_column_width) {
-            eb->line_number_column_width = desired_width;
-        }
-
+    } else {
+        const ssize_t width = bbcode_column_width(env->bbcode, env->cprompt_marker);
         bbcode_style_open(env->bbcode, "ic-prompt");
-    } else if (!env->no_multiline_indent) {
-        ic_emit_continuation_indent(env, eb->prompt_text);
+        if (width <= startw) {
+            term_write_repeat(env->term, " ", startw - width);
+            bbcode_print(env->bbcode, env->cprompt_marker);
+        } else {
+            term_write_repeat(env->term, " ", startw);
+        }
+        bbcode_style_close(env->bbcode);
     }
-    // the marker (skip for line numbers since we include our own separator)
-    if ((row == 0 && !eb->replace_prompt_line_with_number) || !line_numbers_active) {
-        bbcode_print(env->bbcode, (row == 0 ? env->prompt_marker : env->cprompt_marker));
-    }
-    bbcode_style_close(env->bbcode);
     ic_term_mark_input_start(env);
+}
+
+static void edit_write_initial_prompt(ic_env_t* env, editor_t* eb) {
+    ssize_t promptw, cpromptw;
+    edit_get_prompt_width(env, eb, false, &promptw, &cpromptw);
+    edit_write_prompt(env, eb, 0, promptw, 0, 0, 0, false);
 }
 
 static ssize_t edit_decode_codepoint(const char* text, ssize_t len, ssize_t offset,
@@ -9070,8 +9129,10 @@ static bool edit_refresh_rows_iter(const char* s, ssize_t row, ssize_t row_start
     const ssize_t cursor_line = info->cursor_logical_line;
 
     if (should_render) {
-        edit_write_prompt(info->env, info->eb, row, info->in_extra, info->cursor_row, logical_line,
-                          cursor_line, row_is_continuation);
+        if (!info->in_extra) {
+            edit_write_prompt(info->env, info->eb, row, startw, info->cursor_row, logical_line,
+                              cursor_line, row_is_continuation);
+        }
 
         const bool use_attrs =
             !(info->env->no_highlight && info->env->no_bracematch) && info->attrs != NULL;
@@ -9089,13 +9150,15 @@ static bool edit_refresh_rows_iter(const char* s, ssize_t row, ssize_t row_start
             inline_right_row = info->cursor_row;
         }
         const bool has_following_row = (row < info->last_row || info->has_following_row);
+        const ssize_t marker_width =
+            str_wrap_marker_width(info->eb->termw, info->env->line_wrap_marker_width);
         const bool show_wrap_marker =
-            (has_following_row && is_wrap && info->env->line_wrap_marker_width > 0 &&
+            (has_following_row && is_wrap && marker_width > 0 &&
              (tty_is_utf8(info->env->tty) || (uint8_t)info->env->line_wrap_marker[0] < 0x80));
         // A terminal with delayed wrapping keeps its cursor on the last cell of a full
         // row. Erasing from there would erase the last input character or wrap marker.
         const ssize_t content_width = startw + str_column_width_n(s + row_start, row_len) +
-                                      (show_wrap_marker ? info->env->line_wrap_marker_width : 0);
+                                      (show_wrap_marker ? marker_width : 0);
         const bool row_fills_terminal = (content_width >= info->eb->termw);
         const bool should_attempt_inline_right =
             (!info->in_extra && info->eb->inline_right_text != NULL && row == inline_right_row &&
@@ -9226,9 +9289,6 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     }
     eb->replace_prompt_line_with_number = prompt_line_should_use_line_numbers(env, eb);
     edit_set_rendered_hint_snapshot(eb, (sbuf_len(eb->hint) > 0 ? sbuf_string(eb->hint) : NULL));
-    ssize_t promptw, cpromptw;
-    edit_get_prompt_width(env, eb, false, &promptw, &cpromptw);
-
     // The shell and its highlighter must see only editable text.
     stringbuf_t* decorated = NULL;
     ssize_t prefix_len = 0;
@@ -9266,16 +9326,19 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     }
     const ssize_t status_rows = (menu_status_pos < 0 ? 0 : rows_extra - rc_extra.row);
 
-    // calculate rows and row/col position (account for dynamic line number width)
+    // Size the gutter before wrapping the input. Only logical lines have numbers.
+    const ssize_t cursor_logical_line = logical_line_at_pos(display, display_pos);
+    const ssize_t cursor_line_for_display =
+        (eb->force_linear_line_numbers ? -1 : cursor_logical_line);
+    eb->line_number_column_width =
+        (line_numbers_enabled(env)
+             ? edit_line_number_width(count_logical_lines(display), cursor_line_for_display,
+                                      env->relative_line_numbers)
+             : 0);
+    ssize_t promptw, cpromptw;
+    edit_get_prompt_width(env, eb, false, &promptw, &cpromptw);
     rowcol_t rc = {0};
     ssize_t rows_input = 0;
-    ssize_t rows = 0;
-    ssize_t indent_target = compute_continuation_indent_target(env, promptw);
-    int layout_adjustments = 0;
-    ssize_t cursor_row_for_display = 0;
-    ssize_t logical_line_count = count_logical_lines(display);
-    ssize_t cursor_logical_line = logical_line_at_pos(display, display_pos);
-    ssize_t cursor_line_for_display = 0;
     const ssize_t visible_termh = edit_available_terminal_rows(env, eb);
     const ssize_t scrollbar_margin =
         (env->line_wrap_marker_width > 1 ? env->line_wrap_marker_width : 1);
@@ -9294,47 +9357,13 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         rows_input = sbuf_get_rc_at_pos(display, eb->inputw, promptw, cpromptw,
                                         env->line_wrap_marker_width, display_pos, &rc);
 
-        rows = rows_input + rows_extra;
-        cursor_row_for_display = (eb->force_linear_line_numbers ? -1 : rc.row);
-        cursor_line_for_display = (eb->force_linear_line_numbers ? -1 : cursor_logical_line);
-
-        if (line_numbers_enabled(env)) {
-            char line_number_str[16];
-            format_line_number_prompt(line_number_str, sizeof(line_number_str), 0,
-                                      cursor_line_for_display, env->relative_line_numbers);
-            ssize_t max_line_number_width = (ssize_t)strlen(line_number_str);
-
-            format_line_number_prompt(line_number_str, sizeof(line_number_str),
-                                      logical_line_count - 1, cursor_line_for_display,
-                                      env->relative_line_numbers);
-            ssize_t last_width = (ssize_t)strlen(line_number_str);
-            if (last_width > max_line_number_width) {
-                max_line_number_width = last_width;
-            }
-
-            ssize_t desired_cpromptw =
-                (max_line_number_width > indent_target ? max_line_number_width : indent_target);
-
-            if (desired_cpromptw != cpromptw) {
-                cpromptw = desired_cpromptw;
-                if (++layout_adjustments > 4) {
-                    break;
-                }
-                continue;
-            }
-
-            eb->line_number_column_width = desired_cpromptw;
-        } else {
-            eb->line_number_column_width = 0;
-        }
-
         const editline_viewport_t candidate = editline_viewport_for(
             rows_input, rows_extra, rc.row, visible_termh, env->multiline_max_line_count,
             scroll_margin, requested_first_row);
         if (env->show_scrollbars && !eb->input_scrollbar_suppressed &&
             rows_input > candidate.input_row_count && eb->inputw == eb->termw &&
-            scrollbar_column >= 4 && scrollbar_column > promptw + env->line_wrap_marker_width &&
-            scrollbar_column > cpromptw + env->line_wrap_marker_width) {
+            scrollbar_column >= 4 && edit_prefix_fits(env, scrollbar_column, promptw) &&
+            edit_prefix_fits(env, scrollbar_column, cpromptw)) {
             // Reserve a column only for clipped input; menus retain their full-width layout.
             eb->inputw = scrollbar_column;
             continue;
@@ -9343,6 +9372,8 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         break;
     }
 
+    const ssize_t rows = rows_input + rows_extra;
+    const ssize_t cursor_row_for_display = (eb->force_linear_line_numbers ? -1 : rc.row);
     debug_msg(
         "edit: refresh: rows %zd, cursor: %zd,%zd (previous rows %zd, cursor "
         "row "
@@ -9472,33 +9503,7 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     term_start_of_line(env->term);
     term_up(env->term, rrows - 1 - visible_cursor_row);
 
-    ssize_t actual_prompt_width;
-    if (rc.row == 0) {
-        actual_prompt_width = promptw;
-    } else if (line_numbers_enabled(env)) {
-        bool cursor_row_is_continuation = false;
-        ssize_t input_len = sbuf_len(display);
-        if (rc.row_start > 0 && rc.row_start <= input_len) {
-            cursor_row_is_continuation = (sbuf_char_at(display, rc.row_start - 1) != '\n');
-        }
-
-        actual_prompt_width = indent_target;
-        if (!cursor_row_is_continuation) {
-            char line_number_str[16];
-            format_line_number_prompt(line_number_str, sizeof(line_number_str), cursor_logical_line,
-                                      cursor_line_for_display, env->relative_line_numbers);
-            ssize_t line_number_width = (ssize_t)strlen(line_number_str);
-            if (line_number_width > actual_prompt_width) {
-                actual_prompt_width = line_number_width;
-            }
-        }
-        if (eb->line_number_column_width > actual_prompt_width) {
-            actual_prompt_width = eb->line_number_column_width;
-        }
-    } else {
-        actual_prompt_width = cpromptw;
-    }
-
+    const ssize_t actual_prompt_width = (rc.row == 0 ? promptw : cpromptw);
     term_right(env->term, rc.col + actual_prompt_width);
 
     term_flush(env->term);
@@ -9568,6 +9573,10 @@ static void edit_clear_with_prompt_prefix(ic_env_t* env, editor_t* eb,
         prompt_prefix_lines = 0;
     }
 
+    const ssize_t height = term_get_height(env->term);
+    if (height > 0 && prompt_prefix_lines + display_rows > height) {
+        prompt_prefix_lines = (display_rows < height ? height - display_rows : 0);
+    }
     const ssize_t total_rows = prompt_prefix_lines + display_rows;
     term_attr_reset(env->term);
     term_start_of_line(env->term);
@@ -9633,6 +9642,9 @@ static void edit_clear_screen(ic_env_t* env, editor_t* eb) {
     edit_clear(env, eb);
     eb->view_rows = view_rows;
     if (eb->prompt_prefix_lines > 0) {
+        // edit_clear restores the cursor offset. Start the prefix at the top of the screen.
+        term_up(env->term, edit_view_cursor_row(eb));
+        eb->cur_row = eb->view_first_row;
         redraw_prompt_prefix_lines(env, eb);
     }
     edit_refresh(env, eb);
@@ -9680,10 +9692,11 @@ static bool edit_resize(ic_env_t* env, editor_t* eb) {
         return true;
     }
 
-    // recalculate the row layout assuming the hardwrapping for the new terminal
-    // width
+    // The terminal reflows the previous prompt before the editor draws the new one.
+    const bool was_above_input = edit_prompt_above_input(env, eb);
     ssize_t promptw, cpromptw;
     edit_get_prompt_width(env, eb, false, &promptw, &cpromptw);
+    const ssize_t padding = edit_prompt_reflow_padding(env, eb, promptw, newtermw);
     (void)sbuf_insert_at(eb->input, sbuf_string(eb->hint),
                          eb->pos);  // insert used hint
 
@@ -9691,12 +9704,12 @@ static bool edit_resize(ic_env_t* env, editor_t* eb) {
     rowcol_t rc = {0};
     const ssize_t rows_input =
         sbuf_get_wrapped_rc_at_pos(eb->input, eb->inputw, newtermw, promptw, cpromptw,
-                                   env->line_wrap_marker_width, eb->pos, &rc);
+                                   env->line_wrap_marker_width, padding, eb->pos, &rc);
     rowcol_t rc_extra = {0};
     ssize_t rows_extra = 0;
     if (extra != NULL) {
         rows_extra = sbuf_get_wrapped_rc_at_pos(extra, eb->termw, newtermw, 0, 0,
-                                                env->line_wrap_marker_width, 0 /*pos*/, &rc_extra);
+                                                env->line_wrap_marker_width, 0, 0, &rc_extra);
     }
     ssize_t rows = rows_input + rows_extra;
     debug_msg(
@@ -9718,6 +9731,7 @@ static bool edit_resize(ic_env_t* env, editor_t* eb) {
     // Layout included the displayed hint; refresh and completion generation need
     // the actual input so the hint is neither duplicated nor treated as typed text.
     sbuf_delete_at(eb->input, eb->pos, sbuf_len(eb->hint));
+    edit_reflow_prompt(env, eb, was_above_input, promptw + padding, rc.row);
     if (eb->completion_auto_menu_visible) {
         edit_refresh_completion_auto_menu(env, eb, false);
     } else if (!eb->completion_menu_active) {
@@ -11647,6 +11661,7 @@ typedef struct edit_menu_session_s {
     edit_scrollbar_t scrollbar;
     bool maximized;  // temporary for this invocation, never changes configured limits
     const char* prompt_text;
+    char* prompt_prefix_text;
     const char* inline_right_text;
     bool prompt_replacement;
     bool force_prompt_visibility;
@@ -12289,6 +12304,7 @@ static edit_menu_session_t edit_menu_begin(ic_env_t* env, editor_t* eb, const ch
     session.old_highlight = ic_enable_highlight(true);
     (void)ic_enable_highlight(session.old_highlight);
     session.prompt_text = eb->prompt_text;
+    session.prompt_prefix_text = eb->prompt_prefix_text;
     session.inline_right_text = eb->inline_right_text;
     session.prompt_replacement = eb->replace_prompt_line_with_number;
     session.force_prompt_visibility = eb->force_prompt_text_visible;
@@ -12296,10 +12312,9 @@ static edit_menu_session_t edit_menu_begin(ic_env_t* env, editor_t* eb, const ch
     session.prompt_prefix_lines = eb->prompt_prefix_lines;
     session.line_number_column_width = eb->line_number_column_width;
     session.inline_right_width = eb->inline_right_width;
-    if (eb->prompt_prefix_lines > 0) {
-        eb->prompt_prefix_lines = 0;
-        eb->prompt_begins_with_newline = false;
-    }
+    eb->prompt_prefix_text = NULL;
+    eb->prompt_prefix_lines = 0;
+    eb->prompt_begins_with_newline = false;
     eb->force_prompt_text_visible = true;
     eb->replace_prompt_line_with_number = false;
     eb->prompt_text = prompt_text;
@@ -12313,7 +12328,8 @@ static edit_menu_session_t edit_menu_begin(ic_env_t* env, editor_t* eb, const ch
 }
 
 static void edit_menu_refresh(ic_env_t* env, editor_t* eb, edit_menu_session_t* session) {
-    if (session->prompt_prefix_lines <= 0 || session->prompt_prefix_hidden) {
+    if (session->prompt_prefix_hidden || eb->prompt_prefix_lines > 0 ||
+        (session->prompt_prefix_lines == 0 && !edit_prompt_above_input(env, eb))) {
         edit_refresh(env, eb);
         return;
     }
@@ -12321,6 +12337,7 @@ static void edit_menu_refresh(ic_env_t* env, editor_t* eb, edit_menu_session_t* 
     term_begin_update(env->term);
     edit_clear_for_redraw(env, eb, session->prompt_prefix_lines);
     session->prompt_prefix_hidden = true;
+    redraw_prompt_prefix_lines(env, eb);
     edit_refresh(env, eb);
     term_end_update(env->term);
 }
@@ -12339,12 +12356,9 @@ static void edit_menu_finish(ic_env_t* env, editor_t* eb, edit_menu_session_t* s
         editor_undo_restore(eb, false);
     }
 
-    if (session->prompt_prefix_hidden) {
-        term_begin_update(env->term);
-        edit_clear_for_redraw(env, eb, 0);
-    }
-
+    const ssize_t menu_prefix_lines = eb->prompt_prefix_lines;
     eb->prompt_text = session->prompt_text;
+    eb->prompt_prefix_text = session->prompt_prefix_text;
     eb->inline_right_text = session->inline_right_text;
     eb->replace_prompt_line_with_number = session->prompt_replacement;
     eb->force_prompt_text_visible = session->force_prompt_visibility;
@@ -12356,13 +12370,17 @@ static void edit_menu_finish(ic_env_t* env, editor_t* eb, edit_menu_session_t* s
     (void)ic_enable_highlight(session->old_highlight);
     edit_menu_mouse_finish(env, eb, true, &session->mouse_scroll_enabled, &session->mouse_suspended,
                            &session->mouse_focus_reporting_added);
-    if (session->prompt_prefix_hidden) {
+    const bool redraw_prefix = session->prompt_prefix_hidden || menu_prefix_lines > 0 ||
+                               (refresh && edit_prompt_above_input(env, eb));
+    if (redraw_prefix) {
+        term_begin_update(env->term);
+        edit_clear_for_redraw(env, eb, menu_prefix_lines);
         redraw_prompt_prefix_lines(env, eb);
     }
-    if (refresh || session->prompt_prefix_hidden) {
+    if (refresh || redraw_prefix) {
         edit_refresh(env, eb);
     }
-    if (session->prompt_prefix_hidden) {
+    if (redraw_prefix) {
         term_end_update(env->term);
     }
 }
@@ -18401,14 +18419,7 @@ static char* edit_line(ic_env_t* env, const char* prompt_text, const char* inlin
 
     edit_set_bracketed_paste(env, true);
 
-    // Handle multi-line prompts: print prefix lines and use only the last line
-    // as the prompt
-    eb.prompt_prefix_lines = print_prompt_prefix_lines(env, &eb, original_prompt);
-    eb.prompt_begins_with_newline = (original_prompt[0] == '\n');
-    char* last_line_prompt = extract_last_prompt_line(env->mem, original_prompt);
-    eb.prompt_text = last_line_prompt;
-    eb.replace_prompt_line_with_number = prompt_line_should_use_line_numbers(env, &eb);
-
+    edit_set_prompt(env, &eb, original_prompt);
     eb.inline_right_text = inline_right_text;
 
     editstate_init(&eb.undo);
@@ -18439,7 +18450,7 @@ static char* edit_line(ic_env_t* env, const char* prompt_text, const char* inlin
         eb.attrs_extra = attrbuf_new(env->mem);
     }
 
-    edit_write_prompt(env, &eb, 0, false, 0, 0, 0, false);
+    edit_write_initial_prompt(env, &eb);
 
     // Force refresh if initial input was provided to display it immediately
     if (env->initial_input != NULL || inline_right_text != NULL || seeded_multiline_lines) {
@@ -19430,7 +19441,8 @@ ic_public bool ic_resume_readline_terminal(void) {
     eb->view_first_row = 0;
     eb->view_rows = 1;
     eb->view_input_rows = 1;
-    edit_write_prompt(env, eb, 0, false, 0, 0, 0, false);
+    redraw_prompt_prefix_lines(env, eb);
+    edit_write_initial_prompt(env, eb);
     edit_refresh(env, eb);
     return true;
 }
@@ -19552,12 +19564,7 @@ ic_public bool ic_current_loop_advance_with_prompt(const char* new_buffer,
     eb->view_input_rows = 1;
 
     if (original_prompt != NULL) {
-        const char* prompt_text = sbuf_string(original_prompt);
-        mem_free(env->mem, (void*)eb->prompt_text);
-        eb->prompt_text = extract_last_prompt_line(env->mem, prompt_text);
-        eb->prompt_prefix_lines = print_prompt_prefix_lines(env, eb, prompt_text);
-        eb->prompt_begins_with_newline = (prompt_text[0] == '\n');
-        eb->replace_prompt_line_with_number = prompt_line_should_use_line_numbers(env, eb);
+        edit_set_prompt(env, eb, sbuf_string(original_prompt));
     } else if (eb->prompt_prefix_lines > 0) {
         redraw_prompt_prefix_lines(env, eb);
     }
@@ -19565,7 +19572,7 @@ ic_public bool ic_current_loop_advance_with_prompt(const char* new_buffer,
         eb->inline_right_text = original_inline_right;
         eb->inline_right_width = 0;
     }
-    edit_write_prompt(env, eb, 0, false, 0, 0, 0, false);
+    edit_write_initial_prompt(env, eb);
     edit_refresh(env, eb);
     sbuf_free(original_prompt);
     return true;
@@ -19643,14 +19650,7 @@ ic_public bool ic_current_loop_reset(const char* new_buffer, const char* new_pro
     }
 
     if (new_prompt != NULL) {
-        mem_free(env->mem, (void*)eb->prompt_text);
-
-        char* last_line_prompt = extract_last_prompt_line(env->mem, new_prompt);
-        eb->prompt_text = last_line_prompt;
-
-        eb->prompt_prefix_lines = print_prompt_prefix_lines(env, eb, new_prompt);
-        eb->prompt_begins_with_newline = (new_prompt[0] == '\n');
-        eb->replace_prompt_line_with_number = prompt_line_should_use_line_numbers(env, eb);
+        edit_set_prompt(env, eb, new_prompt);
     } else if (old_prompt_prefix_lines > 0) {
         // The display was fully cleared even when only the buffer or right prompt changed.
         redraw_prompt_prefix_lines(env, eb);
@@ -19661,7 +19661,7 @@ ic_public bool ic_current_loop_reset(const char* new_buffer, const char* new_pro
         eb->inline_right_width = 0;  // Will be recalculated
     }
 
-    edit_write_prompt(env, eb, 0, false, 0, 0, 0, false);
+    edit_write_initial_prompt(env, eb);
 
     if (edit_update_status_message(env, eb) && eb->refresh_suppressed) {
         eb->refresh_pending = true;
@@ -28799,6 +28799,7 @@ static ssize_t str_for_each_row(const char* s, ssize_t len, ssize_t termw, ssize
     ssize_t rcol = 0;
     ssize_t rstart = 0;
     ssize_t startw = promptw;
+    wrap_marker_width = str_wrap_marker_width(termw, wrap_marker_width);
     const bool wrap_words = termw > 0 && str_wrap_words(s);
     for (i = 0; i < len;) {
         ssize_t w;
@@ -28906,6 +28907,7 @@ typedef struct wrapped_arg_s {
     ssize_t pos;
     ssize_t newtermw;
     ssize_t wrap_marker_width;
+    ssize_t prompt_padding;
 } wrapped_arg_t;
 
 typedef struct wrowcol_s {
@@ -28916,12 +28918,16 @@ typedef struct wrowcol_s {
 static bool str_get_current_wrapped_pos_iter(const char* s, ssize_t row, ssize_t row_start,
                                              ssize_t row_len, ssize_t startw, bool is_wrap,
                                              const void* arg, void* res) {
-    ic_unused(is_wrap);
     wrowcol_t* wrc = (wrowcol_t*)res;
     const wrapped_arg_t* warg = (const wrapped_arg_t*)arg;
 
     // iterate through the row and record the position and hard-wraps
-    ssize_t hwidth = startw;
+    ssize_t hwidth = startw + (row == 0 ? warg->prompt_padding : 0);
+    if (warg->newtermw > 0 && hwidth > warg->newtermw) {
+        // Keep a full final row until the next character triggers delayed wrapping.
+        wrc->hrows += (hwidth - 1) / warg->newtermw;
+        hwidth = (hwidth - 1) % warg->newtermw + 1;
+    }
     ssize_t i = 0;
     while (i <= row_len) {  // include rowlen as the cursor position can be just
                             // after the last character
@@ -28931,9 +28937,8 @@ static bool str_get_current_wrapped_pos_iter(const char* s, ssize_t row, ssize_t
         if (i < row_len) {
             next = str_next_ofs(s + row_start, row_len, i, &cw);
         } else {
-            // Account for the marker width or the one-column end-of-input cursor.
-            // The newline after a wrapped row does not consume another column.
-            cw = (is_wrap ? warg->wrap_marker_width : (is_cursor ? 1 : 0));
+            // Only a printed marker can force another wrap. The cursor occupies no extra cell.
+            cw = (is_wrap ? warg->wrap_marker_width : 0);
             next = 1;
         }
 
@@ -28953,7 +28958,8 @@ static bool str_get_current_wrapped_pos_iter(const char* s, ssize_t row, ssize_t
             wrc->rc.row_start = row_start;
             wrc->rc.row_len = row_len;
             wrc->rc.row = wrc->hrows + row;
-            wrc->rc.col = hwidth;
+            wrc->rc.col =
+                (warg->newtermw > 0 && hwidth >= warg->newtermw ? warg->newtermw - 1 : hwidth);
             wrc->rc.first_on_row = (i == 0);
             wrc->rc.last_on_row = (i + next >= row_len - (is_wrap ? 1 : 0));
         }
@@ -28966,11 +28972,13 @@ static bool str_get_current_wrapped_pos_iter(const char* s, ssize_t row, ssize_t
 
 static ssize_t str_get_wrapped_rc_at_pos(const char* s, ssize_t len, ssize_t termw,
                                          ssize_t newtermw, ssize_t promptw, ssize_t cpromptw,
-                                         ssize_t wrap_marker_width, ssize_t pos, rowcol_t* rc) {
+                                         ssize_t wrap_marker_width, ssize_t prompt_padding,
+                                         ssize_t pos, rowcol_t* rc) {
     wrapped_arg_t warg;
     warg.pos = pos;
     warg.newtermw = newtermw;
-    warg.wrap_marker_width = wrap_marker_width;
+    warg.wrap_marker_width = str_wrap_marker_width(termw, wrap_marker_width);
+    warg.prompt_padding = prompt_padding;
     wrowcol_t wrc;
     memset(&wrc, 0, sizeof(wrc));
     ssize_t rows = str_for_each_row(s, len, termw, promptw, cpromptw, wrap_marker_width,
@@ -29379,10 +29387,10 @@ ic_private ssize_t sbuf_get_rc_at_pos(stringbuf_t* sbuf, ssize_t termw, ssize_t 
 
 ic_private ssize_t sbuf_get_wrapped_rc_at_pos(stringbuf_t* sbuf, ssize_t termw, ssize_t newtermw,
                                               ssize_t promptw, ssize_t cpromptw,
-                                              ssize_t wrap_marker_width, ssize_t pos,
-                                              rowcol_t* rc) {
+                                              ssize_t wrap_marker_width, ssize_t prompt_padding,
+                                              ssize_t pos, rowcol_t* rc) {
     return str_get_wrapped_rc_at_pos(sbuf->buf, sbuf->count, termw, newtermw, promptw, cpromptw,
-                                     wrap_marker_width, pos, rc);
+                                     wrap_marker_width, prompt_padding, pos, rc);
 }
 
 ic_private ssize_t sbuf_for_each_row(stringbuf_t* sbuf, ssize_t termw, ssize_t promptw,
@@ -30265,7 +30273,8 @@ ic_private void term_set_attr(term_t* term, attr_t attr) {
 }
 
 ic_private void term_clear_lines_to_end(term_t* term) {
-    term_write(term, "\r" IC_CSI "J");
+    // At the top left, tmux saves the screen in scrollback on ED. Erase the row first.
+    term_write(term, "\r" IC_CSI "K" IC_CSI "C" IC_CSI "J\r");
 }
 
 static void term_writef(term_t* term, const char* fmt, ...) {

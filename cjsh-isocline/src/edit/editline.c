@@ -190,7 +190,7 @@ typedef struct editor_s {
         force_prompt_text_visible;  // temporarily prevent prompt replacement (e.g., search prompts)
     const char* inline_right_text;  // inline right-aligned text on input line
     ssize_t inline_right_width;     // cached width of inline right text
-    ssize_t line_number_column_width;  // cached total prefix width when line numbers are shown
+    ssize_t line_number_column_width;  // width of the widest line number and separator
     char* rendered_hint_snapshot;      // most recent hint text that was rendered on screen
     ssize_t last_screen_cursor_row;    // absolute cursor row, kept current across redraws
     ssize_t last_screen_cursor_col;    // absolute cursor column, kept current across redraws
@@ -255,7 +255,7 @@ static bool prompt_line_should_use_line_numbers(const ic_env_t* env, const edito
 
     ic_prompt_line_replacement_state_t predicate = {
         .replace_prompt_line_with_line_number = env->replace_prompt_line_with_line_number,
-        .prompt_has_prefix_lines = (eb->prompt_prefix_lines > 0),
+        .prompt_has_prefix_lines = (eb->prompt_prefix_text != NULL),
         .prompt_begins_with_newline = eb->prompt_begins_with_newline,
         .line_numbers_enabled = line_numbers_enabled(env),
         .input_has_content = (eb->input != NULL && sbuf_len(eb->input) > 0),

@@ -521,6 +521,7 @@ static ssize_t str_for_each_row(const char* s, ssize_t len, ssize_t termw, ssize
     ssize_t rcol = 0;
     ssize_t rstart = 0;
     ssize_t startw = promptw;
+    wrap_marker_width = str_wrap_marker_width(termw, wrap_marker_width);
     const bool wrap_words = termw > 0 && str_wrap_words(s);
     for (i = 0; i < len;) {
         ssize_t w;
@@ -628,6 +629,7 @@ typedef struct wrapped_arg_s {
     ssize_t pos;
     ssize_t newtermw;
     ssize_t wrap_marker_width;
+    ssize_t prompt_padding;
 } wrapped_arg_t;
 
 typedef struct wrowcol_s {
@@ -638,12 +640,16 @@ typedef struct wrowcol_s {
 static bool str_get_current_wrapped_pos_iter(const char* s, ssize_t row, ssize_t row_start,
                                              ssize_t row_len, ssize_t startw, bool is_wrap,
                                              const void* arg, void* res) {
-    ic_unused(is_wrap);
     wrowcol_t* wrc = (wrowcol_t*)res;
     const wrapped_arg_t* warg = (const wrapped_arg_t*)arg;
 
     // iterate through the row and record the position and hard-wraps
-    ssize_t hwidth = startw;
+    ssize_t hwidth = startw + (row == 0 ? warg->prompt_padding : 0);
+    if (warg->newtermw > 0 && hwidth > warg->newtermw) {
+        // Keep a full final row until the next character triggers delayed wrapping.
+        wrc->hrows += (hwidth - 1) / warg->newtermw;
+        hwidth = (hwidth - 1) % warg->newtermw + 1;
+    }
     ssize_t i = 0;
     while (i <= row_len) {  // include rowlen as the cursor position can be just
                             // after the last character
@@ -653,9 +659,8 @@ static bool str_get_current_wrapped_pos_iter(const char* s, ssize_t row, ssize_t
         if (i < row_len) {
             next = str_next_ofs(s + row_start, row_len, i, &cw);
         } else {
-            // Account for the marker width or the one-column end-of-input cursor.
-            // The newline after a wrapped row does not consume another column.
-            cw = (is_wrap ? warg->wrap_marker_width : (is_cursor ? 1 : 0));
+            // Only a printed marker can force another wrap. The cursor occupies no extra cell.
+            cw = (is_wrap ? warg->wrap_marker_width : 0);
             next = 1;
         }
 
@@ -675,7 +680,8 @@ static bool str_get_current_wrapped_pos_iter(const char* s, ssize_t row, ssize_t
             wrc->rc.row_start = row_start;
             wrc->rc.row_len = row_len;
             wrc->rc.row = wrc->hrows + row;
-            wrc->rc.col = hwidth;
+            wrc->rc.col =
+                (warg->newtermw > 0 && hwidth >= warg->newtermw ? warg->newtermw - 1 : hwidth);
             wrc->rc.first_on_row = (i == 0);
             wrc->rc.last_on_row = (i + next >= row_len - (is_wrap ? 1 : 0));
         }
@@ -688,11 +694,13 @@ static bool str_get_current_wrapped_pos_iter(const char* s, ssize_t row, ssize_t
 
 static ssize_t str_get_wrapped_rc_at_pos(const char* s, ssize_t len, ssize_t termw,
                                          ssize_t newtermw, ssize_t promptw, ssize_t cpromptw,
-                                         ssize_t wrap_marker_width, ssize_t pos, rowcol_t* rc) {
+                                         ssize_t wrap_marker_width, ssize_t prompt_padding,
+                                         ssize_t pos, rowcol_t* rc) {
     wrapped_arg_t warg;
     warg.pos = pos;
     warg.newtermw = newtermw;
-    warg.wrap_marker_width = wrap_marker_width;
+    warg.wrap_marker_width = str_wrap_marker_width(termw, wrap_marker_width);
+    warg.prompt_padding = prompt_padding;
     wrowcol_t wrc;
     memset(&wrc, 0, sizeof(wrc));
     ssize_t rows = str_for_each_row(s, len, termw, promptw, cpromptw, wrap_marker_width,
@@ -1101,10 +1109,10 @@ ic_private ssize_t sbuf_get_rc_at_pos(stringbuf_t* sbuf, ssize_t termw, ssize_t 
 
 ic_private ssize_t sbuf_get_wrapped_rc_at_pos(stringbuf_t* sbuf, ssize_t termw, ssize_t newtermw,
                                               ssize_t promptw, ssize_t cpromptw,
-                                              ssize_t wrap_marker_width, ssize_t pos,
-                                              rowcol_t* rc) {
+                                              ssize_t wrap_marker_width, ssize_t prompt_padding,
+                                              ssize_t pos, rowcol_t* rc) {
     return str_get_wrapped_rc_at_pos(sbuf->buf, sbuf->count, termw, newtermw, promptw, cpromptw,
-                                     wrap_marker_width, pos, rc);
+                                     wrap_marker_width, prompt_padding, pos, rc);
 }
 
 ic_private ssize_t sbuf_for_each_row(stringbuf_t* sbuf, ssize_t termw, ssize_t promptw,

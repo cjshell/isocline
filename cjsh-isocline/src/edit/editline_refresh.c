@@ -112,8 +112,10 @@ static bool edit_refresh_rows_iter(const char* s, ssize_t row, ssize_t row_start
     const ssize_t cursor_line = info->cursor_logical_line;
 
     if (should_render) {
-        edit_write_prompt(info->env, info->eb, row, info->in_extra, info->cursor_row, logical_line,
-                          cursor_line, row_is_continuation);
+        if (!info->in_extra) {
+            edit_write_prompt(info->env, info->eb, row, startw, info->cursor_row, logical_line,
+                              cursor_line, row_is_continuation);
+        }
 
         const bool use_attrs =
             !(info->env->no_highlight && info->env->no_bracematch) && info->attrs != NULL;
@@ -131,13 +133,15 @@ static bool edit_refresh_rows_iter(const char* s, ssize_t row, ssize_t row_start
             inline_right_row = info->cursor_row;
         }
         const bool has_following_row = (row < info->last_row || info->has_following_row);
+        const ssize_t marker_width =
+            str_wrap_marker_width(info->eb->termw, info->env->line_wrap_marker_width);
         const bool show_wrap_marker =
-            (has_following_row && is_wrap && info->env->line_wrap_marker_width > 0 &&
+            (has_following_row && is_wrap && marker_width > 0 &&
              (tty_is_utf8(info->env->tty) || (uint8_t)info->env->line_wrap_marker[0] < 0x80));
         // A terminal with delayed wrapping keeps its cursor on the last cell of a full
         // row. Erasing from there would erase the last input character or wrap marker.
         const ssize_t content_width = startw + str_column_width_n(s + row_start, row_len) +
-                                      (show_wrap_marker ? info->env->line_wrap_marker_width : 0);
+                                      (show_wrap_marker ? marker_width : 0);
         const bool row_fills_terminal = (content_width >= info->eb->termw);
         const bool should_attempt_inline_right =
             (!info->in_extra && info->eb->inline_right_text != NULL && row == inline_right_row &&
@@ -268,9 +272,6 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     }
     eb->replace_prompt_line_with_number = prompt_line_should_use_line_numbers(env, eb);
     edit_set_rendered_hint_snapshot(eb, (sbuf_len(eb->hint) > 0 ? sbuf_string(eb->hint) : NULL));
-    ssize_t promptw, cpromptw;
-    edit_get_prompt_width(env, eb, false, &promptw, &cpromptw);
-
     // The shell and its highlighter must see only editable text.
     stringbuf_t* decorated = NULL;
     ssize_t prefix_len = 0;
@@ -308,16 +309,19 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     }
     const ssize_t status_rows = (menu_status_pos < 0 ? 0 : rows_extra - rc_extra.row);
 
-    // calculate rows and row/col position (account for dynamic line number width)
+    // Size the gutter before wrapping the input. Only logical lines have numbers.
+    const ssize_t cursor_logical_line = logical_line_at_pos(display, display_pos);
+    const ssize_t cursor_line_for_display =
+        (eb->force_linear_line_numbers ? -1 : cursor_logical_line);
+    eb->line_number_column_width =
+        (line_numbers_enabled(env)
+             ? edit_line_number_width(count_logical_lines(display), cursor_line_for_display,
+                                      env->relative_line_numbers)
+             : 0);
+    ssize_t promptw, cpromptw;
+    edit_get_prompt_width(env, eb, false, &promptw, &cpromptw);
     rowcol_t rc = {0};
     ssize_t rows_input = 0;
-    ssize_t rows = 0;
-    ssize_t indent_target = compute_continuation_indent_target(env, promptw);
-    int layout_adjustments = 0;
-    ssize_t cursor_row_for_display = 0;
-    ssize_t logical_line_count = count_logical_lines(display);
-    ssize_t cursor_logical_line = logical_line_at_pos(display, display_pos);
-    ssize_t cursor_line_for_display = 0;
     const ssize_t visible_termh = edit_available_terminal_rows(env, eb);
     const ssize_t scrollbar_margin =
         (env->line_wrap_marker_width > 1 ? env->line_wrap_marker_width : 1);
@@ -336,47 +340,13 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         rows_input = sbuf_get_rc_at_pos(display, eb->inputw, promptw, cpromptw,
                                         env->line_wrap_marker_width, display_pos, &rc);
 
-        rows = rows_input + rows_extra;
-        cursor_row_for_display = (eb->force_linear_line_numbers ? -1 : rc.row);
-        cursor_line_for_display = (eb->force_linear_line_numbers ? -1 : cursor_logical_line);
-
-        if (line_numbers_enabled(env)) {
-            char line_number_str[16];
-            format_line_number_prompt(line_number_str, sizeof(line_number_str), 0,
-                                      cursor_line_for_display, env->relative_line_numbers);
-            ssize_t max_line_number_width = (ssize_t)strlen(line_number_str);
-
-            format_line_number_prompt(line_number_str, sizeof(line_number_str),
-                                      logical_line_count - 1, cursor_line_for_display,
-                                      env->relative_line_numbers);
-            ssize_t last_width = (ssize_t)strlen(line_number_str);
-            if (last_width > max_line_number_width) {
-                max_line_number_width = last_width;
-            }
-
-            ssize_t desired_cpromptw =
-                (max_line_number_width > indent_target ? max_line_number_width : indent_target);
-
-            if (desired_cpromptw != cpromptw) {
-                cpromptw = desired_cpromptw;
-                if (++layout_adjustments > 4) {
-                    break;
-                }
-                continue;
-            }
-
-            eb->line_number_column_width = desired_cpromptw;
-        } else {
-            eb->line_number_column_width = 0;
-        }
-
         const editline_viewport_t candidate = editline_viewport_for(
             rows_input, rows_extra, rc.row, visible_termh, env->multiline_max_line_count,
             scroll_margin, requested_first_row);
         if (env->show_scrollbars && !eb->input_scrollbar_suppressed &&
             rows_input > candidate.input_row_count && eb->inputw == eb->termw &&
-            scrollbar_column >= 4 && scrollbar_column > promptw + env->line_wrap_marker_width &&
-            scrollbar_column > cpromptw + env->line_wrap_marker_width) {
+            scrollbar_column >= 4 && edit_prefix_fits(env, scrollbar_column, promptw) &&
+            edit_prefix_fits(env, scrollbar_column, cpromptw)) {
             // Reserve a column only for clipped input; menus retain their full-width layout.
             eb->inputw = scrollbar_column;
             continue;
@@ -385,6 +355,8 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         break;
     }
 
+    const ssize_t rows = rows_input + rows_extra;
+    const ssize_t cursor_row_for_display = (eb->force_linear_line_numbers ? -1 : rc.row);
     debug_msg(
         "edit: refresh: rows %zd, cursor: %zd,%zd (previous rows %zd, cursor "
         "row "
@@ -514,33 +486,7 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     term_start_of_line(env->term);
     term_up(env->term, rrows - 1 - visible_cursor_row);
 
-    ssize_t actual_prompt_width;
-    if (rc.row == 0) {
-        actual_prompt_width = promptw;
-    } else if (line_numbers_enabled(env)) {
-        bool cursor_row_is_continuation = false;
-        ssize_t input_len = sbuf_len(display);
-        if (rc.row_start > 0 && rc.row_start <= input_len) {
-            cursor_row_is_continuation = (sbuf_char_at(display, rc.row_start - 1) != '\n');
-        }
-
-        actual_prompt_width = indent_target;
-        if (!cursor_row_is_continuation) {
-            char line_number_str[16];
-            format_line_number_prompt(line_number_str, sizeof(line_number_str), cursor_logical_line,
-                                      cursor_line_for_display, env->relative_line_numbers);
-            ssize_t line_number_width = (ssize_t)strlen(line_number_str);
-            if (line_number_width > actual_prompt_width) {
-                actual_prompt_width = line_number_width;
-            }
-        }
-        if (eb->line_number_column_width > actual_prompt_width) {
-            actual_prompt_width = eb->line_number_column_width;
-        }
-    } else {
-        actual_prompt_width = cpromptw;
-    }
-
+    const ssize_t actual_prompt_width = (rc.row == 0 ? promptw : cpromptw);
     term_right(env->term, rc.col + actual_prompt_width);
 
     term_flush(env->term);
@@ -610,6 +556,10 @@ static void edit_clear_with_prompt_prefix(ic_env_t* env, editor_t* eb,
         prompt_prefix_lines = 0;
     }
 
+    const ssize_t height = term_get_height(env->term);
+    if (height > 0 && prompt_prefix_lines + display_rows > height) {
+        prompt_prefix_lines = (display_rows < height ? height - display_rows : 0);
+    }
     const ssize_t total_rows = prompt_prefix_lines + display_rows;
     term_attr_reset(env->term);
     term_start_of_line(env->term);
@@ -675,6 +625,9 @@ static void edit_clear_screen(ic_env_t* env, editor_t* eb) {
     edit_clear(env, eb);
     eb->view_rows = view_rows;
     if (eb->prompt_prefix_lines > 0) {
+        // edit_clear restores the cursor offset. Start the prefix at the top of the screen.
+        term_up(env->term, edit_view_cursor_row(eb));
+        eb->cur_row = eb->view_first_row;
         redraw_prompt_prefix_lines(env, eb);
     }
     edit_refresh(env, eb);
@@ -722,10 +675,11 @@ static bool edit_resize(ic_env_t* env, editor_t* eb) {
         return true;
     }
 
-    // recalculate the row layout assuming the hardwrapping for the new terminal
-    // width
+    // The terminal reflows the previous prompt before the editor draws the new one.
+    const bool was_above_input = edit_prompt_above_input(env, eb);
     ssize_t promptw, cpromptw;
     edit_get_prompt_width(env, eb, false, &promptw, &cpromptw);
+    const ssize_t padding = edit_prompt_reflow_padding(env, eb, promptw, newtermw);
     (void)sbuf_insert_at(eb->input, sbuf_string(eb->hint),
                          eb->pos);  // insert used hint
 
@@ -733,12 +687,12 @@ static bool edit_resize(ic_env_t* env, editor_t* eb) {
     rowcol_t rc = {0};
     const ssize_t rows_input =
         sbuf_get_wrapped_rc_at_pos(eb->input, eb->inputw, newtermw, promptw, cpromptw,
-                                   env->line_wrap_marker_width, eb->pos, &rc);
+                                   env->line_wrap_marker_width, padding, eb->pos, &rc);
     rowcol_t rc_extra = {0};
     ssize_t rows_extra = 0;
     if (extra != NULL) {
         rows_extra = sbuf_get_wrapped_rc_at_pos(extra, eb->termw, newtermw, 0, 0,
-                                                env->line_wrap_marker_width, 0 /*pos*/, &rc_extra);
+                                                env->line_wrap_marker_width, 0, 0, &rc_extra);
     }
     ssize_t rows = rows_input + rows_extra;
     debug_msg(
@@ -760,6 +714,7 @@ static bool edit_resize(ic_env_t* env, editor_t* eb) {
     // Layout included the displayed hint; refresh and completion generation need
     // the actual input so the hint is neither duplicated nor treated as typed text.
     sbuf_delete_at(eb->input, eb->pos, sbuf_len(eb->hint));
+    edit_reflow_prompt(env, eb, was_above_input, promptw + padding, rc.row);
     if (eb->completion_auto_menu_visible) {
         edit_refresh_completion_auto_menu(env, eb, false);
     } else if (!eb->completion_menu_active) {

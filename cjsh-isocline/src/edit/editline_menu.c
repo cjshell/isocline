@@ -32,6 +32,7 @@ typedef struct edit_menu_session_s {
     edit_scrollbar_t scrollbar;
     bool maximized;  // temporary for this invocation, never changes configured limits
     const char* prompt_text;
+    char* prompt_prefix_text;
     const char* inline_right_text;
     bool prompt_replacement;
     bool force_prompt_visibility;
@@ -674,6 +675,7 @@ static edit_menu_session_t edit_menu_begin(ic_env_t* env, editor_t* eb, const ch
     session.old_highlight = ic_enable_highlight(true);
     (void)ic_enable_highlight(session.old_highlight);
     session.prompt_text = eb->prompt_text;
+    session.prompt_prefix_text = eb->prompt_prefix_text;
     session.inline_right_text = eb->inline_right_text;
     session.prompt_replacement = eb->replace_prompt_line_with_number;
     session.force_prompt_visibility = eb->force_prompt_text_visible;
@@ -681,10 +683,9 @@ static edit_menu_session_t edit_menu_begin(ic_env_t* env, editor_t* eb, const ch
     session.prompt_prefix_lines = eb->prompt_prefix_lines;
     session.line_number_column_width = eb->line_number_column_width;
     session.inline_right_width = eb->inline_right_width;
-    if (eb->prompt_prefix_lines > 0) {
-        eb->prompt_prefix_lines = 0;
-        eb->prompt_begins_with_newline = false;
-    }
+    eb->prompt_prefix_text = NULL;
+    eb->prompt_prefix_lines = 0;
+    eb->prompt_begins_with_newline = false;
     eb->force_prompt_text_visible = true;
     eb->replace_prompt_line_with_number = false;
     eb->prompt_text = prompt_text;
@@ -698,7 +699,8 @@ static edit_menu_session_t edit_menu_begin(ic_env_t* env, editor_t* eb, const ch
 }
 
 static void edit_menu_refresh(ic_env_t* env, editor_t* eb, edit_menu_session_t* session) {
-    if (session->prompt_prefix_lines <= 0 || session->prompt_prefix_hidden) {
+    if (session->prompt_prefix_hidden || eb->prompt_prefix_lines > 0 ||
+        (session->prompt_prefix_lines == 0 && !edit_prompt_above_input(env, eb))) {
         edit_refresh(env, eb);
         return;
     }
@@ -706,6 +708,7 @@ static void edit_menu_refresh(ic_env_t* env, editor_t* eb, edit_menu_session_t* 
     term_begin_update(env->term);
     edit_clear_for_redraw(env, eb, session->prompt_prefix_lines);
     session->prompt_prefix_hidden = true;
+    redraw_prompt_prefix_lines(env, eb);
     edit_refresh(env, eb);
     term_end_update(env->term);
 }
@@ -724,12 +727,9 @@ static void edit_menu_finish(ic_env_t* env, editor_t* eb, edit_menu_session_t* s
         editor_undo_restore(eb, false);
     }
 
-    if (session->prompt_prefix_hidden) {
-        term_begin_update(env->term);
-        edit_clear_for_redraw(env, eb, 0);
-    }
-
+    const ssize_t menu_prefix_lines = eb->prompt_prefix_lines;
     eb->prompt_text = session->prompt_text;
+    eb->prompt_prefix_text = session->prompt_prefix_text;
     eb->inline_right_text = session->inline_right_text;
     eb->replace_prompt_line_with_number = session->prompt_replacement;
     eb->force_prompt_text_visible = session->force_prompt_visibility;
@@ -741,13 +741,17 @@ static void edit_menu_finish(ic_env_t* env, editor_t* eb, edit_menu_session_t* s
     (void)ic_enable_highlight(session->old_highlight);
     edit_menu_mouse_finish(env, eb, true, &session->mouse_scroll_enabled, &session->mouse_suspended,
                            &session->mouse_focus_reporting_added);
-    if (session->prompt_prefix_hidden) {
+    const bool redraw_prefix = session->prompt_prefix_hidden || menu_prefix_lines > 0 ||
+                               (refresh && edit_prompt_above_input(env, eb));
+    if (redraw_prefix) {
+        term_begin_update(env->term);
+        edit_clear_for_redraw(env, eb, menu_prefix_lines);
         redraw_prompt_prefix_lines(env, eb);
     }
-    if (refresh || session->prompt_prefix_hidden) {
+    if (refresh || redraw_prefix) {
         edit_refresh(env, eb);
     }
-    if (session->prompt_prefix_hidden) {
+    if (redraw_prefix) {
         term_end_update(env->term);
     }
 }

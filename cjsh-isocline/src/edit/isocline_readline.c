@@ -339,6 +339,11 @@ ic_public char* ic_readline(const char* prompt_text, const char* inline_right_te
     return ic_readline_with_status(prompt_text, inline_right_text, initial_input).input;
 }
 
+ic_public bool ic_uses_editor(void) {
+    const ic_env_t* env = ic_get_env();
+    return env != NULL && !env->noedit;
+}
+
 ic_public bool ic_async_stop(void) {
     ic_env_t* env = ic_get_env_if_initialized();
     return env != NULL && env->tty != NULL && tty_code_pushback(env->tty, KEY_EVENT_INTERRUPT);

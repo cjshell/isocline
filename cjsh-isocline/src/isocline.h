@@ -250,6 +250,12 @@ void ic_prepare_terminal_for_command(void);
 /// next prompt. Call after reclaiming terminal ownership and before prompt hooks.
 void ic_recover_terminal(void);
 
+/// Use false to retain the foreground command's echo setting in canonical mode.
+void ic_recover_terminal_ex(bool restore_echo);
+
+/// Return true if the line editor reads prompt markup.
+bool ic_uses_editor(void);
+
 /// An item displayed by ic_show_menu().
 typedef struct ic_menu_item_s {
     /// Primary text displayed for the item. Must not be NULL or empty.

@@ -83,7 +83,7 @@ ic_private bool tty_take_redraw_request(tty_t* tty);
 ic_private bool tty_capture_pending_raw(tty_t* tty, stringbuf_t* out);
 // Preserve the distinction between Return and Ctrl+J while readline is idle.
 ic_private void tty_enable_typeahead_capture_mode(tty_t* tty, bool enable);
-ic_private void tty_adopt_external_modes(tty_t* tty);
+ic_private void tty_adopt_external_modes(tty_t* tty, bool restore_echo);
 // Queue raw typeahead bytes independently from the small parser pushback buffer.
 // The queue survives a readline boundary so bytes following Return are available
 // to the next readline cycle.

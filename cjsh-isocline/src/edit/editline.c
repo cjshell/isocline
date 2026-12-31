@@ -174,6 +174,7 @@ typedef struct editor_s {
     int64_t idle_deadline_ms;            // shared idle deadline for the editor and nested menus
     int64_t refresh_deadline_ms;         // next prompt refresh tick
     int64_t status_message_deadline_ms;  // next delayed status refresh
+    int64_t refresh_defer_start_ms;      // monotonic time when deferral started
     ssize_t history_idx;                 // current index in the history
     bool last_arg_yank_active;           // whether yank-last-arg is cycling through history
     ssize_t last_arg_yank_history_idx;   // history index currently used for yank-last-arg
@@ -307,6 +308,7 @@ static void edit_insert_auto_indented_linefeed(ic_env_t* env, editor_t* eb);
 static bool edit_try_expand_abbreviation(ic_env_t* env, editor_t* eb, bool boundary_char_present,
                                          bool modification_started);
 static void edit_refresh(ic_env_t* env, editor_t* eb);
+static bool edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input);
 static void edit_refresh_hint(ic_env_t* env, editor_t* eb);
 static void redraw_prompt_prefix_lines(ic_env_t* env, editor_t* eb);
 static bool edit_handle_mouse_click(ic_env_t* env, editor_t* eb, const char* rendered_hint);

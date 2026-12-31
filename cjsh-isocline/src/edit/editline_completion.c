@@ -277,8 +277,13 @@ static void edit_refresh_completion_auto_menu(ic_env_t* env, editor_t* eb, bool 
 
     // Passive suggestions run on every edit. Use hint semantics to let completers reuse
     // caches and defer process launches until Tab, while retaining the full menu budget.
-    const ssize_t count = completions_generate_hint(env, env->completions, sbuf_string(eb->input),
-                                                    eb->pos, IC_MAX_COMPLETIONS_TO_TRY);
+    bool cancelled = false;
+    const ssize_t count = edit_generate_hint_completions(env, eb, sbuf_string(eb->input), eb->pos,
+                                                         IC_MAX_COMPLETIONS_TO_TRY, &cancelled);
+    if (cancelled || edit_refresh_should_preempt(env, eb)) {
+        edit_mark_refresh_deferred(env, eb);
+        return;
+    }
     // A sole candidate that already matches the replaced text has nothing to offer.
     if (count <= 0 || (count == 1 && edit_completion_matches_input(env, eb, 0))) {
         eb->completion_menu_maximized = false;
@@ -326,6 +331,11 @@ static void edit_refresh_completion_auto_menu(ic_env_t* env, editor_t* eb, bool 
     (void)sbuf_append(eb->extra, header);
     const ssize_t items_start = sbuf_len(eb->extra);
     for (ssize_t idx = 0; idx < visible; idx++) {
+        if ((idx & 3) == 0 && edit_refresh_should_preempt(env, eb)) {
+            sbuf_clear(eb->extra);
+            edit_mark_refresh_deferred(env, eb);
+            return;
+        }
         editor_append_completion(env, eb, idx, width, false);
         (void)sbuf_append(eb->extra, "\n");
     }
@@ -333,18 +343,23 @@ static void edit_refresh_completion_auto_menu(ic_env_t* env, editor_t* eb, bool 
     edit_menu_append_scrollbar(env, eb, &scrollbar, items_start, &window);
     edit_menu_append_scroll_hint(eb->extra, count, visible, window.scroll_offset);
     (void)sbuf_append(eb->extra, footer);
+    if (edit_refresh_should_preempt(env, eb)) {
+        sbuf_clear(eb->extra);
+        edit_mark_refresh_deferred(env, eb);
+        return;
+    }
     eb->completion_auto_menu_rows = edit_menu_rendered_rows(env, eb, sbuf_string(eb->extra));
     eb->completion_auto_menu_visible = true;
     const bool delayed = delay_hint && env->hint_delay > 0 &&
                          !edit_completion_is_current_word_spell(env, eb, 0, NULL, NULL);
-    if (delayed) {
-        edit_refresh(env, eb);
+    if (delayed && !edit_refresh_impl(env, eb, false)) {
+        return;
     }
     if (hint != NULL) {
         sbuf_replace(eb->hint, hint);
     }
     if (!delayed) {
-        edit_refresh(env, eb);
+        (void)edit_refresh_impl(env, eb, false);
     }
 }
 
@@ -598,6 +613,8 @@ static bool edit_recompute_completion_list(ic_env_t* env, editor_t* eb, ssize_t*
 }
 
 static void edit_completion_menu(ic_env_t* env, editor_t* eb, ssize_t selected) {
+    eb->main_key_dispatch = false;
+    eb->burst_key = false;
     ssize_t count = completions_count(env->completions);
     if (count <= 0 && !completions_awaits_candidates(env->completions)) {
         sbuf_clear(eb->extra);
@@ -1137,6 +1154,8 @@ static bool edit_activate_completion_auto_menu_on_click(ic_env_t* env, editor_t*
 }
 
 static void edit_generate_completions(ic_env_t* env, editor_t* eb, bool autotab) {
+    eb->main_key_dispatch = false;
+    eb->burst_key = false;
     debug_msg("edit: complete: %zd: %s\n", eb->pos, sbuf_string(eb->input));
     if (eb->pos < 0) {
         return;

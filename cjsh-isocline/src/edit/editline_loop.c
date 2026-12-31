@@ -210,9 +210,19 @@ static bool edit_update_status_message(ic_env_t* env, editor_t* eb) {
     return changed;
 }
 
-// Text keys and backspace only edit the buffer. A burst of them can share one redraw.
-static bool edit_key_is_burst_edit(code_t c) {
-    return c == KEY_BACKSP || code_is_unicode(c, NULL);
+// Simple editing and backward-motion keys do not read hints or layout. A burst of them can share
+// one redraw. Keys rebound to other actions or mouse toggles flush first and run non-preemptibly.
+static bool edit_key_is_burst_edit(const ic_env_t* env, code_t c) {
+    if (edit_key_is_mouse_toggle_binding(env, c)) {
+        return false;
+    }
+    ic_key_action_t action = IC_KEY_ACTION_NONE;
+    if (key_binding_lookup_action(env, c, &action)) {
+        return action == IC_KEY_ACTION_DELETE_BACKWARD || action == IC_KEY_ACTION_DELETE_FORWARD ||
+               action == IC_KEY_ACTION_CURSOR_LEFT;
+    }
+    return c == KEY_BACKSP || c == KEY_DEL || c == KEY_LEFT || c == KEY_CTRL_B ||
+           code_is_unicode(c, NULL);
 }
 
 // Do the hint, status, and redraw that typed-ahead keys postponed.
@@ -224,6 +234,7 @@ static void edit_flush_deferred_refresh(ic_env_t* env, editor_t* eb) {
     eb->burst_key = false;
     edit_refresh_hint(env, eb);
     eb->refresh_deferred = false;
+    eb->refresh_defer_start_ms = 0;
     eb->main_key_dispatch = false;
     // As the loop top does after an edit: a delayed hint redraw has not shown the status.
     if (edit_update_status_message(env, eb)) {
@@ -429,6 +440,8 @@ static char* edit_line(ic_env_t* env, const char* prompt_text, const char* inlin
     }
 
     const code_t c = edit_read_keys(env, &eb, initial_requests_submit, false);
+    eb.main_key_dispatch = false;
+    eb.burst_key = false;
     const bool idle_timeout_received = c == KEY_NONE;
     const bool ctrl_d_pressed = c == KEY_CTRL_D;
     const bool stop_event_received = c == KEY_EVENT_STOP;
@@ -584,8 +597,24 @@ edit_loop_entry:
                     eb->input_scrollbar_cursor_query_attempted = true;
                     (void)edit_query_screen_cursor_pos(env, eb);
                 }
-                if (env->idle_timeout > 0 || eb->status_message_refresh_pending ||
-                    edit_prompt_refresh_enabled(env)) {
+                if (eb->refresh_deferred && !eb->refresh_suppressed) {
+                    // Never block while a draw is deferred. Queued bytes may be a discarded
+                    // terminal reply that produces no key.
+                    if (tty_read_timeout(env->tty, 0, &c)) {
+                        if (c != KEY_EVENT_RESIZE && c != KEY_EVENT_READLINE) {
+                            edit_note_input_activity(env, eb);
+                            hint_delay_satisfied = false;
+                            if (env->hint_delay > 0 && sbuf_len(eb->hint) > 0) {
+                                sbuf_clear(eb->hint);
+                                sbuf_clear(eb->hint_help);
+                            }
+                        }
+                    } else {
+                        edit_flush_deferred_refresh(env, eb);
+                        continue;
+                    }
+                } else if (env->idle_timeout > 0 || eb->status_message_refresh_pending ||
+                           edit_prompt_refresh_enabled(env)) {
                     while (true) {
                         // A negative wait blocks until input arrives.
                         long idle_remaining =
@@ -717,7 +746,7 @@ edit_loop_entry:
 
             if (!eb->refresh_suppressed) {
                 const bool vi_normal = (env->vi_mode_enabled && eb->vi_mode == IC_VI_MODE_NORMAL);
-                const bool burst_key = !vi_normal && edit_key_is_burst_edit(c);
+                const bool burst_key = !vi_normal && edit_key_is_burst_edit(env, c);
                 if (eb->refresh_deferred && !burst_key) {
                     // Other keys may read the hint, menus, or screen layout: draw first.
                     edit_flush_deferred_refresh(env, eb);
@@ -826,10 +855,18 @@ edit_loop_entry:
                 eb->request_submit = true;
                 submit_after_key = false;
             }
-            if (env->editor_callback != NULL &&
-                env->editor_callback(IC_EDITOR_KEY, tty_editor_key(env->tty, c), env->editor_arg)) {
-                mem_free(eb->mem, pending_hint);
-                continue;
+            if (env->editor_callback != NULL) {
+                const bool saved_main_dispatch = eb->main_key_dispatch;
+                const bool saved_burst_key = eb->burst_key;
+                eb->main_key_dispatch = false;
+                eb->burst_key = false;
+                const code_t editor_key = tty_editor_key(env->tty, c);
+                if (env->editor_callback(IC_EDITOR_KEY, editor_key, env->editor_arg)) {
+                    mem_free(eb->mem, pending_hint);
+                    continue;
+                }
+                eb->main_key_dispatch = saved_main_dispatch;
+                eb->burst_key = saved_burst_key;
             }
 
             if (env->vi_mode_enabled && edit_vi_handle_key(env, eb, c)) {
@@ -1128,5 +1165,7 @@ edit_loop_entry:
         (void)edit_expand_abbreviation_if_needed(env, eb, false);
         c = KEY_ENTER;
     }
+    eb->main_key_dispatch = false;
+    eb->burst_key = false;
     return c;
 }

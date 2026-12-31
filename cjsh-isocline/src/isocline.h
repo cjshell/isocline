@@ -825,6 +825,10 @@ void ic_highlight(ic_highlight_env_t* henv, long pos, long count, const char* st
 /// Return true if the byte range [start, end) intersects the displayed input.
 bool ic_highlight_is_visible(const ic_highlight_env_t* henv, long start, long end);
 
+/// Return true if newer input preempted this highlight pass and the callback
+/// should return early.
+bool ic_stop_highlighting(const ic_highlight_env_t* henv);
+
 /// Exclude one character from automatic brace matching.
 void ic_highlight_brace_skip(ic_highlight_env_t* henv, long pos);
 
@@ -1527,8 +1531,8 @@ bool ic_set_completion_poll(ic_completion_env_t* cenv, ic_completion_poll_fun_t*
 /// Do we have already some completions?
 bool ic_has_completions(const ic_completion_env_t* cenv);
 
-/// Do we already have enough completions and should we return if possible? (for
-/// improved latency)
+/// Return true if the completer has enough candidates or if newer input
+/// preempted a passive suggestion, so the callback should return early.
 bool ic_stop_completing(const ic_completion_env_t* cenv);
 
 /// Primitive completion, cannot be used with most transformers (like

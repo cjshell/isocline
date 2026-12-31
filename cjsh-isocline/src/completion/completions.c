@@ -68,7 +68,28 @@ struct completions_s {
     void* poll_arg;
     bool adds_candidates;
     bool regenerating;
+    ic_cancel_check_fun_t* cancel_check;
+    void* cancel_arg;
+    bool cancelled;
+    unsigned int cancel_poll_counter;
 };
+
+static bool completions_check_cancelled(completions_t* cms, bool force_check) {
+    if (cms == NULL || cms->cancel_check == NULL) {
+        return false;
+    }
+    if (cms->cancelled) {
+        return true;
+    }
+    if (!force_check && (++cms->cancel_poll_counter & 7U) != 0) {
+        return false;
+    }
+    if (cms->cancel_check(cms->cancel_arg)) {
+        cms->cancelled = true;
+        return true;
+    }
+    return false;
+}
 
 static void default_filename_completer(ic_completion_env_t* cenv, const char* prefix);
 
@@ -317,7 +338,7 @@ static bool completions_prepare_index(completions_t* cms) {
 ic_private bool completions_add(completions_t* cms, const char* replacement, const char* display,
                                 const char* help, const char* source, ssize_t delete_before,
                                 ssize_t delete_after) {
-    if (cms->completer_max <= 0) {
+    if (cms->completer_max <= 0 || completions_check_cancelled(cms, false)) {
         return false;
     }
 
@@ -600,7 +621,14 @@ ic_public bool ic_has_completions(const ic_completion_env_t* cenv) {
 }
 
 ic_public bool ic_stop_completing(const ic_completion_env_t* cenv) {
-    return (cenv == NULL ? true : cenv->env->completions->completer_max <= 0);
+    if (cenv == NULL) {
+        return true;
+    }
+    completions_t* cms = cenv->env->completions;
+    if (cms->completer_max <= 0) {
+        return true;
+    }
+    return completions_check_cancelled(cms, true);
 }
 
 static ssize_t completion_apply(completion_t* cm, stringbuf_t* sbuf, ssize_t pos) {
@@ -845,7 +873,11 @@ ic_public void ic_set_default_completer(ic_completer_fun_t* completer, void* arg
 
 static ssize_t completions_generate_internal(struct ic_env_s* env, completions_t* cms,
                                              const char* input, ssize_t pos, ssize_t max,
-                                             bool is_hint) {
+                                             bool is_hint, ic_cancel_check_fun_t* cancel_check,
+                                             void* cancel_arg, bool* was_cancelled) {
+    if (was_cancelled != NULL) {
+        *was_cancelled = false;
+    }
     completions_clear(cms);
     if (cms->completer == NULL || input == NULL || ic_strlen(input) < pos) {
         return 0;
@@ -870,31 +902,60 @@ static ssize_t completions_generate_internal(struct ic_env_s* env, completions_t
     cms->completer_max = max;
     cms->input = mem_strdup(cms->mem, input);
     cms->input_pos = pos;
+    cms->cancel_check = cancel_check;
+    cms->cancel_arg = cancel_arg;
+    cms->cancelled = false;
+    cms->cancel_poll_counter = 0;
 
-    cms->completer(&cenv, prefix);
+    if (!completions_check_cancelled(cms, true)) {
+        cms->completer(&cenv, prefix);
+    }
+
+    const bool cancelled = cms->cancelled || completions_check_cancelled(cms, true);
+    cms->cancel_check = NULL;
+    cms->cancel_arg = NULL;
+    cms->cancelled = false;
+    cms->cancel_poll_counter = 0;
 
     if (prefix_alloc != NULL) {
         mem_free(cms->mem, prefix_alloc);
+    }
+    if (cancelled) {
+        completions_clear(cms);
+        if (was_cancelled != NULL) {
+            *was_cancelled = true;
+        }
+        return 0;
     }
     return completions_count(cms);
 }
 
 ic_private ssize_t completions_generate(struct ic_env_s* env, completions_t* cms, const char* input,
                                         ssize_t pos, ssize_t max) {
-    return completions_generate_internal(env, cms, input, pos, max, false);
+    return completions_generate_internal(env, cms, input, pos, max, false, NULL, NULL, NULL);
 }
 
 ic_private ssize_t completions_regenerate(struct ic_env_s* env, completions_t* cms,
                                           const char* input, ssize_t pos, ssize_t max) {
     cms->regenerating = true;
-    const ssize_t count = completions_generate_internal(env, cms, input, pos, max, false);
+    const ssize_t count =
+        completions_generate_internal(env, cms, input, pos, max, false, NULL, NULL, NULL);
     cms->regenerating = false;
     return count;
 }
 
 ic_private ssize_t completions_generate_hint(struct ic_env_s* env, completions_t* cms,
                                              const char* input, ssize_t pos, ssize_t max) {
-    return completions_generate_internal(env, cms, input, pos, max, true);
+    return completions_generate_internal(env, cms, input, pos, max, true, NULL, NULL, NULL);
+}
+
+ic_private ssize_t completions_generate_hint_cancellable(struct ic_env_s* env, completions_t* cms,
+                                                         const char* input, ssize_t pos,
+                                                         ssize_t max,
+                                                         ic_cancel_check_fun_t* cancel_check,
+                                                         void* cancel_arg, bool* was_cancelled) {
+    return completions_generate_internal(env, cms, input, pos, max, true, cancel_check, cancel_arg,
+                                         was_cancelled);
 }
 
 // The default completer when no completer is set

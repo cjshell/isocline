@@ -1099,7 +1099,9 @@ static const char* const k_history_menu_footer =
     "[ic-diminish](↑↓/wheel:navigate shift+↑/↓:page enter:run tab:edit alt+c:case "
     "alt+d:directory alt+n:nested alt+p:parents alt+s:sort ctrl+j:resize esc:cancel)[/]";
 
-static bool edit_key_is_burst_edit(code_t c);
+static bool edit_key_is_query_burst(code_t c) {
+    return c == KEY_BACKSP || code_is_unicode(c, NULL);
+}
 
 static void edit_history_fuzzy_search(ic_env_t* env, editor_t* eb, char* initial) {
     // Share the Up/Down snapshot: reopening the search reuses it while the history is unchanged.
@@ -1526,7 +1528,7 @@ again:;
             if (!edit_menu_read_key(env, eb, &next_c)) {
                 break;
             }
-            if (edit_key_is_burst_edit(next_c)) {
+            if (edit_key_is_query_burst(next_c)) {
                 const edit_menu_input_t next_change =
                     edit_menu_handle_input(env, eb, next_c, &menu_session, match_count,
                                            last_display_count, last_max_scroll, &scroll_offset,

@@ -35,7 +35,10 @@ typedef struct refresh_info_s {
     ic_env_t* env;
     editor_t* eb;
     attrbuf_t* attrs;
+    const edit_scrollbar_t* scrollbar;
     bool in_extra;
+    bool preemptible;
+    bool aborted;
     ssize_t first_row;
     ssize_t last_row;
     ssize_t cursor_row;
@@ -44,6 +47,64 @@ typedef struct refresh_info_s {
     bool continuation_row;
     bool has_following_row;
 } refresh_info_t;
+
+// Force a completed frame at least once every 33 ms (~30 FPS) under continuous input.
+#define EDIT_REFRESH_MAX_DEFER_MS (33)
+
+typedef struct edit_cancel_ctx_s {
+    const ic_env_t* env;
+    const editor_t* eb;
+} edit_cancel_ctx_t;
+
+static bool edit_refresh_can_preempt(const ic_env_t* env, const editor_t* eb) {
+    if (env == NULL || eb == NULL || env->tty == NULL) {
+        return false;
+    }
+    if (!eb->main_key_dispatch || !eb->burst_key || eb->refresh_suppressed) {
+        return false;
+    }
+    if (eb->refresh_defer_start_ms > 0 &&
+        edit_monotonic_time_ms() - eb->refresh_defer_start_ms >= EDIT_REFRESH_MAX_DEFER_MS) {
+        return false;
+    }
+    return true;
+}
+
+static bool edit_refresh_should_preempt(const ic_env_t* env, const editor_t* eb) {
+    return edit_refresh_can_preempt(env, eb) && tty_input_pending(env->tty);
+}
+
+static bool edit_refresh_cancel_cb(void* arg) {
+    const edit_cancel_ctx_t* ctx = (const edit_cancel_ctx_t*)arg;
+    return ctx != NULL && edit_refresh_should_preempt(ctx->env, ctx->eb);
+}
+
+static void edit_mark_refresh_deferred(ic_env_t* env, editor_t* eb) {
+    sbuf_clear(eb->hint);
+    sbuf_clear(eb->hint_help);
+    if (eb->completion_auto_menu_visible) {
+        sbuf_clear(eb->extra);
+        eb->completion_auto_menu_visible = false;
+    }
+    completions_clear(env->completions);
+    if (eb->refresh_defer_start_ms == 0) {
+        eb->refresh_defer_start_ms = edit_monotonic_time_ms();
+    }
+    eb->refresh_deferred = true;
+}
+
+static ssize_t edit_generate_hint_completions(ic_env_t* env, editor_t* eb, const char* input,
+                                              ssize_t pos, ssize_t max, bool* was_cancelled) {
+    if (edit_refresh_can_preempt(env, eb)) {
+        edit_cancel_ctx_t ctx = {env, eb};
+        return completions_generate_hint_cancellable(env, env->completions, input, pos, max,
+                                                     &edit_refresh_cancel_cb, &ctx, was_cancelled);
+    }
+    if (was_cancelled != NULL) {
+        *was_cancelled = false;
+    }
+    return completions_generate_hint(env, env->completions, input, pos, max);
+}
 
 static void edit_render_inline_right_prompt(refresh_info_t* info, ssize_t row,
                                             ssize_t current_pos) {
@@ -106,6 +167,11 @@ static bool edit_refresh_rows_iter(const char* s, ssize_t row, ssize_t row_start
         return true;  // should not occur
     }
 
+    if (info->preemptible && (row & 3) == 0 && edit_refresh_should_preempt(info->env, info->eb)) {
+        info->aborted = true;
+        return true;
+    }
+
     const bool should_render = (row >= info->first_row);
     const bool row_is_continuation = (!info->in_extra ? info->continuation_row : false);
     const ssize_t logical_line = info->logical_line;
@@ -157,8 +223,8 @@ static bool edit_refresh_rows_iter(const char* s, ssize_t row, ssize_t row_start
         if (should_attempt_inline_right) {
             edit_render_inline_right_prompt(info, row, content_width);
         }
-        const edit_scrollbar_t* bar = &info->eb->input_scrollbar;
-        const bool show_scrollbar = (!info->in_extra && bar->rows > 0);
+        const edit_scrollbar_t* bar = info->scrollbar;
+        const bool show_scrollbar = (!info->in_extra && bar != NULL && bar->rows > 0);
         if (show_scrollbar) {
             // Clear old text between this row's content and the track before jumping columns.
             term_clear_to_end_of_line(term);
@@ -188,18 +254,22 @@ static bool edit_refresh_rows_iter(const char* s, ssize_t row, ssize_t row_start
     return (row >= info->last_row);
 }
 
-static void edit_refresh_rows(ic_env_t* env, editor_t* eb, stringbuf_t* input, attrbuf_t* attrs,
-                              ssize_t promptw, ssize_t cpromptw, bool in_extra, ssize_t first_row,
-                              ssize_t last_row, bool has_following_row, ssize_t cursor_row,
-                              ssize_t cursor_logical_line) {
+static bool edit_refresh_rows(ic_env_t* env, editor_t* eb, stringbuf_t* input, attrbuf_t* attrs,
+                              const edit_scrollbar_t* scrollbar, ssize_t promptw, ssize_t cpromptw,
+                              bool in_extra, ssize_t first_row, ssize_t last_row,
+                              bool has_following_row, ssize_t cursor_row,
+                              ssize_t cursor_logical_line, bool preemptible) {
     if (input == NULL) {
-        return;
+        return true;
     }
     refresh_info_t info;
     info.env = env;
     info.eb = eb;
     info.attrs = attrs;
+    info.scrollbar = scrollbar;
     info.in_extra = in_extra;
+    info.preemptible = preemptible;
+    info.aborted = false;
     info.first_row = first_row;
     info.last_row = last_row;
     info.cursor_row = cursor_row;
@@ -209,6 +279,7 @@ static void edit_refresh_rows(ic_env_t* env, editor_t* eb, stringbuf_t* input, a
     info.has_following_row = has_following_row;
     (void)sbuf_for_each_row(input, in_extra ? eb->termw : eb->inputw, promptw, cpromptw,
                             env->line_wrap_marker_width, &edit_refresh_rows_iter, &info, NULL);
+    return !info.aborted;
 }
 
 static bool sbuf_ends_with_newline(stringbuf_t* sbuf) {
@@ -265,13 +336,34 @@ static ssize_t input_offset_without_hint(ssize_t offset, ssize_t pos, ssize_t hi
     return offset - pos < hint_len ? pos : offset - hint_len;
 }
 
-static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
+static bool edit_refresh_match_braces(ic_env_t* env, editor_t* eb, ic_cancel_check_fun_t* cancel,
+                                      void* cancel_arg) {
+    if (env->no_bracematch) {
+        return true;
+    }
+    const attr_t match_attr = bbcode_style(env->bbcode, "ic-bracematch");
+    const attr_t error_attr = bbcode_style(env->bbcode, "ic-error");
+    const char* braces = ic_env_get_match_braces(env);
+    return highlight_match_braces_cancellable(sbuf_string(eb->input), eb->attrs, eb->pos, braces,
+                                              match_attr, error_attr, cancel, cancel_arg);
+}
+
+static bool edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     // Repainting can erase a terminal's native selection during the capture handoff.
     if (eb->mouse_terminal_selection_suspended) {
-        return;
+        return true;
     }
+    const bool preemptible = (!full_input && edit_refresh_can_preempt(env, eb));
+    if (!full_input && edit_refresh_should_preempt(env, eb)) {
+        edit_mark_refresh_deferred(env, eb);
+        return false;
+    }
+
+    const bool prev_replace_prompt_line_with_number = eb->replace_prompt_line_with_number;
+    const ssize_t prev_line_number_column_width = eb->line_number_column_width;
+    const ssize_t prev_inputw = eb->inputw;
+
     eb->replace_prompt_line_with_number = prompt_line_should_use_line_numbers(env, eb);
-    edit_set_rendered_hint_snapshot(eb, (sbuf_len(eb->hint) > 0 ? sbuf_string(eb->hint) : NULL));
     // The shell and its highlighter must see only editable text.
     stringbuf_t* decorated = NULL;
     ssize_t prefix_len = 0;
@@ -297,6 +389,7 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         sbuf_len(eb->hint) > 0
             ? sbuf_insert_at(display, sbuf_string(eb->hint), display_pos) - display_pos
             : 0;
+    bool hint_in_display = (hint_len > 0);
 
     const bool menu_active = (sbuf_len(eb->extra) > 0);
     ssize_t menu_status_pos = -1;
@@ -355,6 +448,10 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         break;
     }
 
+    if (!full_input && edit_refresh_should_preempt(env, eb)) {
+        goto abort_before_frame;
+    }
+
     const ssize_t rows = rows_input + rows_extra;
     const ssize_t cursor_row_for_display = (eb->force_linear_line_numbers ? -1 : rc.row);
     debug_msg(
@@ -387,6 +484,7 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         // Layout includes the hint. The shell reads only the editable text.
         if (hint_len > 0) {
             sbuf_delete_at(display, display_pos, hint_len);
+            hint_in_display = false;
             begin = input_offset_without_hint(begin, display_pos, hint_len);
             end = input_offset_without_hint(end, display_pos, hint_len);
         }
@@ -397,12 +495,18 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
             begin = input_offset_without_hint(begin, 0, prefix_len);
             end = input_offset_without_hint(end, 0, prefix_len);
         }
-        highlight(env->mem, env->bbcode, sbuf_string(eb->input), eb->attrs,
-                  (env->no_highlight ? NULL : env->highlighter), env->highlighter_arg, begin, end);
-        if (!env->no_bracematch) {
-            highlight_match_braces(
-                sbuf_string(eb->input), eb->attrs, eb->pos, ic_env_get_match_braces(env),
-                bbcode_style(env->bbcode, "ic-bracematch"), bbcode_style(env->bbcode, "ic-error"));
+        edit_cancel_ctx_t cancel_ctx = {env, eb};
+        ic_cancel_check_fun_t* cancel_fn = (preemptible ? &edit_refresh_cancel_cb : NULL);
+        if (!highlight_cancellable(env->mem, env->bbcode, sbuf_string(eb->input), eb->attrs,
+                                   (env->no_highlight ? NULL : env->highlighter),
+                                   env->highlighter_arg, begin, end, cancel_fn, &cancel_ctx)) {
+            goto abort_before_frame;
+        }
+        if (!edit_refresh_match_braces(env, eb, cancel_fn, &cancel_ctx)) {
+            goto abort_before_frame;
+        }
+        if (!full_input && edit_refresh_should_preempt(env, eb)) {
+            goto abort_before_frame;
         }
         if (decorated != NULL) {
             attrbuf_insert_at(eb->attrs, 0, prefix_len, attr_none());
@@ -410,6 +514,7 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         }
         if (hint_len > 0) {
             (void)sbuf_insert_at(display, sbuf_string(eb->hint), display_pos);
+            hint_in_display = true;
             attrbuf_insert_at(eb->attrs, display_pos, hint_len,
                               bbcode_style(env->bbcode, "ic-hint"));
         }
@@ -423,23 +528,20 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     assert(visible_cursor_row >= 0 && visible_cursor_row < viewport.input_row_count);
     assert(view_rows >= 1 && (full_input || view_rows <= visible_termh));
 
-    edit_scrollbar_t* bar = &eb->input_scrollbar;
-    if (eb->inputw < eb->termw) {
-        if (bar->column != scrollbar_column || bar->rows != viewport.input_row_count) {
-            edit_scrollbar_release(env, eb, bar);
-        }
-        bar->in_input = true;
-        bar->column = scrollbar_column;
-        edit_scrollbar_layout(bar, viewport.input_row_count, viewport.input_row_count,
+    const bool show_input_scrollbar = (eb->inputw < eb->termw);
+    edit_scrollbar_t frame_scrollbar = eb->input_scrollbar;
+    if (show_input_scrollbar) {
+        frame_scrollbar.in_input = true;
+        frame_scrollbar.column = scrollbar_column;
+        edit_scrollbar_layout(&frame_scrollbar, viewport.input_row_count, viewport.input_row_count,
                               rows_input - viewport.input_row_count, first_input_row);
     } else {
-        edit_scrollbar_release(env, eb, bar);
-        bar->rows = 0;
-        bar->scroll_pending = false;
-        eb->input_scrollbar_cursor_query_attempted = false;
+        frame_scrollbar.rows = 0;
     }
 
-    // reduce flicker
+    // Stage the entire frame in memory so we can abort without writing partial output to fd_out.
+    term_frame_state_t term_frame;
+    term_begin_frame(env->term, &term_frame);
     buffer_mode_t bmode = term_set_buffer_mode(env->term, BUFFERED);
 
     // Back up from the cursor's physical row in the previous viewport. Logical row counts can be
@@ -456,20 +558,27 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
 
     // Render the input viewport and then any helper/menu rows. These regions are intentionally
     // non-contiguous in the logical layout when input rows above or below the cursor are hidden.
-    edit_refresh_rows(env, eb, display, eb->attrs, promptw, cpromptw, false, first_input_row,
-                      last_input_row, viewport.extra_row_count > 0, cursor_row_for_display,
-                      cursor_line_for_display);
+    if (!edit_refresh_rows(env, eb, display, eb->attrs, &frame_scrollbar, promptw, cpromptw, false,
+                           first_input_row, last_input_row, viewport.extra_row_count > 0,
+                           cursor_row_for_display, cursor_line_for_display, preemptible)) {
+        goto abort_in_frame;
+    }
     if (visible_extra_rows > 0) {
         assert(extra != NULL);
-        edit_refresh_rows(env, eb, extra, eb->attrs_extra, 0, 0, true, 0, visible_extra_rows - 1,
-                          visible_status_rows > 0, cursor_row_for_display, -1);
+        if (!edit_refresh_rows(env, eb, extra, eb->attrs_extra, NULL, 0, 0, true, 0,
+                               visible_extra_rows - 1, visible_status_rows > 0,
+                               cursor_row_for_display, -1, preemptible)) {
+            goto abort_in_frame;
+        }
     }
     if (visible_status_rows > 0) {
         // Preserve the status when a resize or a status update leaves too little room.
         assert(extra != NULL);
-        edit_refresh_rows(env, eb, extra, eb->attrs_extra, 0, 0, true, rc_extra.row,
-                          rc_extra.row + visible_status_rows - 1, false, cursor_row_for_display,
-                          -1);
+        if (!edit_refresh_rows(env, eb, extra, eb->attrs_extra, NULL, 0, 0, true, rc_extra.row,
+                               rc_extra.row + visible_status_rows - 1, false,
+                               cursor_row_for_display, -1, preemptible)) {
+            goto abort_in_frame;
+        }
     }
 
     ssize_t rrows = view_rows;
@@ -489,12 +598,35 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     const ssize_t actual_prompt_width = (rc.row == 0 ? promptw : cpromptw);
     term_right(env->term, rc.col + actual_prompt_width);
 
-    term_flush(env->term);
+    if (!full_input && edit_refresh_should_preempt(env, eb)) {
+        goto abort_in_frame;
+    }
 
+    edit_scrollbar_t* bar = &eb->input_scrollbar;
+    if (show_input_scrollbar) {
+        if (bar->column != scrollbar_column || bar->rows != viewport.input_row_count) {
+            edit_scrollbar_release(env, eb, bar);
+        }
+        bar->in_input = true;
+        bar->column = scrollbar_column;
+        edit_scrollbar_layout(bar, viewport.input_row_count, viewport.input_row_count,
+                              rows_input - viewport.input_row_count, first_input_row);
+    } else {
+        edit_scrollbar_release(env, eb, bar);
+        bar->rows = 0;
+        bar->scroll_pending = false;
+        eb->input_scrollbar_cursor_query_attempted = false;
+    }
+
+    term_commit_frame(env->term);
     (void)term_set_buffer_mode(env->term, bmode);
 
+    edit_set_rendered_hint_snapshot(eb, (sbuf_len(eb->hint) > 0 ? sbuf_string(eb->hint) : NULL));
+
     // Restore the editable input after rendering.
-    sbuf_delete_at(display, display_pos, hint_len);
+    if (hint_in_display) {
+        sbuf_delete_at(display, display_pos, hint_len);
+    }
     sbuf_free(decorated);
     sbuf_delete_at(eb->extra, 0, sbuf_len(eb->hint_help));
     attrbuf_clear(eb->attrs);
@@ -520,10 +652,30 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     eb->view_menu_status_rows = visible_status_rows;
     eb->clear_to_end_on_refresh = false;
     eb->force_linear_line_numbers = false;
+    eb->refresh_defer_start_ms = 0;
+    return true;
+
+abort_in_frame:
+    term_abort_frame(env->term, &term_frame);
+    (void)term_set_buffer_mode(env->term, bmode);
+
+abort_before_frame:
+    eb->replace_prompt_line_with_number = prev_replace_prompt_line_with_number;
+    eb->line_number_column_width = prev_line_number_column_width;
+    eb->inputw = prev_inputw;
+    if (hint_in_display) {
+        sbuf_delete_at(display, display_pos, hint_len);
+    }
+    sbuf_free(decorated);
+    attrbuf_clear(eb->attrs);
+    attrbuf_clear(eb->attrs_extra);
+    sbuf_free(extra);
+    edit_mark_refresh_deferred(env, eb);
+    return false;
 }
 
 static void edit_refresh(ic_env_t* env, editor_t* eb) {
-    edit_refresh_impl(env, eb, false);
+    (void)edit_refresh_impl(env, eb, false);
 }
 
 static void edit_clear(ic_env_t* env, editor_t* eb) {
@@ -738,7 +890,15 @@ static void editor_append_hint_help(editor_t* eb, const char* help) {
 // completions exist, so one redraw shows both instead of a second redraw for the status.
 static void edit_refresh_with_status(ic_env_t* env, editor_t* eb) {
     if (eb->main_key_dispatch) {
+        if (edit_refresh_should_preempt(env, eb)) {
+            edit_mark_refresh_deferred(env, eb);
+            return;
+        }
         (void)edit_update_status_message(env, eb);
+        if (edit_refresh_should_preempt(env, eb)) {
+            edit_mark_refresh_deferred(env, eb);
+            return;
+        }
     }
     edit_refresh(env, eb);
 }
@@ -752,13 +912,10 @@ static void edit_refresh_hint(ic_env_t* env, editor_t* eb) {
     eb->refresh_pending = false;
 
     if (eb->main_key_dispatch) {
-        if (eb->burst_key && tty_input_pending(env->tty)) {
-            // More keys wait. Skip the hint, status, and redraw for this state: the main loop
-            // does them once the input is idle or before a key that needs them.
-            sbuf_clear(eb->hint);
-            sbuf_clear(eb->hint_help);
-            completions_clear(env->completions);
-            eb->refresh_deferred = true;
+        if (edit_refresh_should_preempt(env, eb)) {
+            // More keys wait. Skip the hint, status, and redraw for this state. The main loop
+            // runs them once the input is idle or before a key that needs them.
+            edit_mark_refresh_deferred(env, eb);
             return;
         }
         eb->refresh_deferred = false;
@@ -793,14 +950,19 @@ static void edit_refresh_hint(ic_env_t* env, editor_t* eb) {
         return;
     }
 
-    if (env->hint_delay > 0) {
-        // refresh without hint first
-        edit_refresh(env, eb);
+    // Refresh without a hint first. Stop early if new input preempted the draw.
+    if (env->hint_delay > 0 && !edit_refresh_impl(env, eb, false)) {
+        return;
     }
 
-    // and see if we can construct a hint (displayed after a delay)
+    // Build a hint and stop immediately if another key arrives during completion.
+    bool cancelled = false;
     ssize_t count =
-        completions_generate_hint(env, env->completions, sbuf_string(eb->input), eb->pos, 2);
+        edit_generate_hint_completions(env, eb, sbuf_string(eb->input), eb->pos, 2, &cancelled);
+    if (cancelled || edit_refresh_should_preempt(env, eb)) {
+        edit_mark_refresh_deferred(env, eb);
+        return;
+    }
     bool has_spell_completion =
         (count >= 1 && edit_completion_is_current_word_spell(env, eb, 0, NULL, NULL));
     if (count >= 1) {
@@ -816,13 +978,20 @@ static void edit_refresh_hint(ic_env_t* env, editor_t* eb) {
                     ssize_t pos = eb->pos;
                     const char* extra_hint = hint;
                     do {
+                        if (edit_refresh_should_preempt(env, eb)) {
+                            cancelled = true;
+                            break;
+                        }
                         ssize_t newpos = sbuf_insert_at(sb, extra_hint, pos);
                         if (newpos <= pos) {
                             break;
                         }
                         pos = newpos;
-                        count = completions_generate_hint(env, env->completions, sbuf_string(sb),
-                                                          pos, 2);
+                        count = edit_generate_hint_completions(env, eb, sbuf_string(sb), pos, 2,
+                                                               &cancelled);
+                        if (cancelled) {
+                            break;
+                        }
                         if (count == 1) {
                             const char* extra_help = NULL;
                             extra_hint = completions_get_hint(env->completions, 0, &extra_help);
@@ -833,6 +1002,10 @@ static void edit_refresh_hint(ic_env_t* env, editor_t* eb) {
                         }
                     } while (count == 1);
                     sbuf_free(sb);
+                    if (cancelled || edit_refresh_should_preempt(env, eb)) {
+                        edit_mark_refresh_deferred(env, eb);
+                        return;
+                    }
                 }
             }
         }

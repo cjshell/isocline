@@ -338,9 +338,14 @@ static bool filename_complete_indir(ic_completion_env_t* cenv, stringbuf_t* dir,
     dir_cursor d = 0;
     dir_entry entry;
     bool cont = true;
+    unsigned int scanned = 0;
     bool opened = os_findfirst(cenv->env->mem, sbuf_string(dir), &d, &entry);
     if (opened) {
         do {
+            if ((++scanned & 63U) == 0 && ic_stop_completing(cenv)) {
+                cont = false;
+                break;
+            }
             const char* name = os_direntry_name(&entry);
             if (name != NULL && strcmp(name, ".") != 0 && strcmp(name, "..") != 0 &&
                 ic_istarts_with(name, base_prefix)) {
@@ -413,6 +418,9 @@ static void filename_completer(ic_completion_env_t* cenv, const char* prefix) {
             const char* next;
             const char* root = fclosure->roots;
             while (root != NULL) {
+                if (ic_stop_completing(cenv)) {
+                    break;
+                }
                 sbuf_clear(root_dir);
                 next = strchr(root, ';');
                 if (next == NULL) {

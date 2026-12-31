@@ -79,6 +79,7 @@ struct term_s {
     buffer_mode_t bufmode;      // buffer mode
     stringbuf_t* buf;           // buffer for buffered output
     unsigned int update_depth;  // number of active synchronized updates
+    unsigned int frame_depth;   // number of active staged frames
     bool track_output;          // track visible output for prompt newline detection
     bool line_state_tracked;    // have we tracked output since last reset?
     bool line_has_visible;      // visible content since last newline
@@ -368,7 +369,7 @@ ic_private void term_write_n(term_t* term, const char* s, ssize_t n) {
 }
 
 ic_private void term_flush(term_t* term) {
-    if (term->update_depth == 0 && sbuf_len(term->buf) > 0) {
+    if (term->update_depth == 0 && term->frame_depth == 0 && sbuf_len(term->buf) > 0) {
         (void)term_write_direct(term, sbuf_string(term->buf), sbuf_len(term->buf));
         sbuf_clear(term->buf);
     }
@@ -390,6 +391,41 @@ ic_private void term_end_update(term_t* term) {
     }
 }
 
+ic_private void term_begin_frame(term_t* term, term_frame_state_t* saved) {
+    if (saved != NULL) {
+        saved->buf_len = sbuf_len(term->buf);
+        saved->attr = term->attr;
+        saved->line_state_tracked = term->line_state_tracked;
+        saved->line_has_visible = term->line_has_visible;
+        saved->cursor_state_tracked = term->cursor_state_tracked;
+        saved->cursor_at_line_start = term->cursor_at_line_start;
+    }
+    term->frame_depth++;
+}
+
+ic_private void term_commit_frame(term_t* term) {
+    assert(term->frame_depth > 0);
+    if (--term->frame_depth == 0) {
+        term_flush(term);
+    }
+}
+
+ic_private void term_abort_frame(term_t* term, const term_frame_state_t* saved) {
+    assert(term->frame_depth > 0);
+    term->frame_depth--;
+    if (saved != NULL) {
+        const ssize_t cur_len = sbuf_len(term->buf);
+        if (cur_len > saved->buf_len) {
+            sbuf_delete_at(term->buf, saved->buf_len, cur_len - saved->buf_len);
+        }
+        term->attr = saved->attr;
+        term->line_state_tracked = saved->line_state_tracked;
+        term->line_has_visible = saved->line_has_visible;
+        term->cursor_state_tracked = saved->cursor_state_tracked;
+        term->cursor_at_line_start = saved->cursor_at_line_start;
+    }
+}
+
 ic_private buffer_mode_t term_set_buffer_mode(term_t* term, buffer_mode_t mode) {
     buffer_mode_t oldmode = term->bufmode;
     if (oldmode != mode) {
@@ -402,6 +438,9 @@ ic_private buffer_mode_t term_set_buffer_mode(term_t* term, buffer_mode_t mode) 
 }
 
 static void term_check_flush(term_t* term, bool contains_nl) {
+    if (term->update_depth > 0 || term->frame_depth > 0) {
+        return;
+    }
     if (term->bufmode == UNBUFFERED || sbuf_len(term->buf) > 4000 ||
         (term->bufmode == LINEBUFFERED && contains_nl)) {
         term_flush(term);

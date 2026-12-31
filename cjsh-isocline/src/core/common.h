@@ -68,6 +68,9 @@ static inline ssize_t to_ssize_t(size_t sz) {
     return (sz <= SIZE_MAX / 2 ? (ssize_t)sz : 0);
 }
 
+// Callback that returns true when pending input should stop a speculative pass.
+typedef bool(ic_cancel_check_fun_t)(void* arg);
+
 ic_private void ic_memmove(void* dest, const void* src, ssize_t n);
 ic_private void ic_memcpy(void* dest, const void* src, ssize_t n);
 

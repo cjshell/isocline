@@ -44,14 +44,42 @@ struct ic_highlight_env_s {
     ssize_t visible_end;
     bbcode_t* bbcode;
     alloc_t* mem;
+    ic_cancel_check_fun_t* cancel_check;
+    void* cancel_arg;
+    bool* cancelled;
+    unsigned int* cancel_poll_counter;
 };
 
-ic_private void highlight(alloc_t* mem, bbcode_t* bb, const char* s, attrbuf_t* attrs,
-                          ic_highlight_fun_t* highlighter, void* arg, ssize_t visible_start,
-                          ssize_t visible_end) {
+static bool highlight_check_cancelled(const ic_highlight_env_t* henv, bool force_check) {
+    if (henv == NULL || henv->cancel_check == NULL || henv->cancelled == NULL) {
+        return false;
+    }
+    if (*henv->cancelled) {
+        return true;
+    }
+    if (!force_check && henv->cancel_poll_counter != NULL &&
+        (++(*henv->cancel_poll_counter) & 7U) != 0) {
+        return false;
+    }
+    if (henv->cancel_check(henv->cancel_arg)) {
+        *henv->cancelled = true;
+        return true;
+    }
+    return false;
+}
+
+ic_private bool highlight_cancellable(alloc_t* mem, bbcode_t* bb, const char* s, attrbuf_t* attrs,
+                                      ic_highlight_fun_t* highlighter, void* arg,
+                                      ssize_t visible_start, ssize_t visible_end,
+                                      ic_cancel_check_fun_t* cancel_check, void* cancel_arg) {
     const ssize_t len = ic_strlen(s);
     if (len <= 0) {
-        return;
+        return true;
+    }
+    bool cancelled = false;
+    unsigned int poll_counter = 0;
+    if (cancel_check != NULL && cancel_check(cancel_arg)) {
+        return false;
     }
     attrbuf_set_at(attrs, 0, len, attr_none());  // fill to length of s
     if (highlighter != NULL) {
@@ -63,8 +91,23 @@ ic_private void highlight(alloc_t* mem, bbcode_t* bb, const char* s, attrbuf_t* 
         henv.visible_end = (visible_end < 0 ? len : visible_end);
         henv.bbcode = bb;
         henv.mem = mem;
+        henv.cancel_check = cancel_check;
+        henv.cancel_arg = cancel_arg;
+        henv.cancelled = &cancelled;
+        henv.cancel_poll_counter = &poll_counter;
         (*highlighter)(&henv, s, arg);
     }
+    if (!cancelled && cancel_check != NULL && cancel_check(cancel_arg)) {
+        cancelled = true;
+    }
+    return !cancelled;
+}
+
+ic_private void highlight(alloc_t* mem, bbcode_t* bb, const char* s, attrbuf_t* attrs,
+                          ic_highlight_fun_t* highlighter, void* arg, ssize_t visible_start,
+                          ssize_t visible_end) {
+    (void)highlight_cancellable(mem, bb, s, attrs, highlighter, arg, visible_start, visible_end,
+                                NULL, NULL);
 }
 
 // A negative `len` counts Unicode characters from `pos`.
@@ -91,8 +134,13 @@ ic_public bool ic_highlight_is_visible(const ic_highlight_env_t* henv, long star
            start < henv->visible_end && end > henv->visible_start;
 }
 
+ic_public bool ic_stop_highlighting(const ic_highlight_env_t* henv) {
+    return henv == NULL || highlight_check_cancelled(henv, true);
+}
+
 ic_public void ic_highlight(ic_highlight_env_t* henv, long pos, long count, const char* style) {
-    if (henv == NULL || style == NULL || style[0] == 0 || pos < 0) {
+    if (henv == NULL || style == NULL || style[0] == 0 || pos < 0 ||
+        highlight_check_cancelled(henv, false)) {
         return;
     }
     ssize_t len = count;
@@ -103,7 +151,8 @@ ic_public void ic_highlight(ic_highlight_env_t* henv, long pos, long count, cons
 }
 
 ic_public void ic_highlight_brace_skip(ic_highlight_env_t* henv, long pos) {
-    if (henv == NULL || pos < 0 || pos >= henv->input_len) {
+    if (henv == NULL || pos < 0 || pos >= henv->input_len ||
+        highlight_check_cancelled(henv, false)) {
         return;
     }
     attrbuf_brace_skip_at_set(henv->attrs, pos);
@@ -118,7 +167,8 @@ typedef struct brace_s {
 } brace_t;
 
 ic_public void ic_highlight_formatted(ic_highlight_env_t* henv, const char* s, const char* fmt) {
-    if (s == NULL || s[0] == 0 || fmt == NULL) {
+    if (henv == NULL || s == NULL || s[0] == 0 || fmt == NULL ||
+        highlight_check_cancelled(henv, true)) {
         return;
     }
     attrbuf_t* attrs = attrbuf_new(henv->mem);
@@ -140,13 +190,19 @@ ic_public void ic_highlight_formatted(ic_highlight_env_t* henv, const char* s, c
     attrbuf_free(attrs);
 }
 
-ic_private void highlight_match_braces(const char* s, attrbuf_t* attrs, ssize_t cursor_pos,
-                                       const char* braces, attr_t match_attr, attr_t error_attr) {
+ic_private bool highlight_match_braces_cancellable(const char* s, attrbuf_t* attrs,
+                                                   ssize_t cursor_pos, const char* braces,
+                                                   attr_t match_attr, attr_t error_attr,
+                                                   ic_cancel_check_fun_t* cancel_check,
+                                                   void* cancel_arg) {
     brace_t open[MAX_NESTING + 1];
     ssize_t nesting = 0;
     const ssize_t brace_len = ic_strlen(braces);
     const ssize_t len = ic_strlen(s);
     for (ssize_t i = 0; i < len; i++) {
+        if (cancel_check != NULL && (i & 4095) == 0 && cancel_check(cancel_arg)) {
+            return false;
+        }
         if (attrbuf_brace_skip_at(attrs, i)) {
             continue;
         }
@@ -155,7 +211,7 @@ ic_private void highlight_match_braces(const char* s, attrbuf_t* attrs, ssize_t 
         for (ssize_t b = 0; b < brace_len; b += 2) {
             if (c == braces[b]) {
                 if (nesting >= MAX_NESTING) {
-                    return;  // give up
+                    return true;  // give up
                 }
                 open[nesting].close = braces[b + 1];
                 open[nesting].pos = i;
@@ -198,6 +254,13 @@ ic_private void highlight_match_braces(const char* s, attrbuf_t* attrs, ssize_t 
         }
     }
     // note: don't mark further unmatched open braces as in error
+    return true;
+}
+
+ic_private void highlight_match_braces(const char* s, attrbuf_t* attrs, ssize_t cursor_pos,
+                                       const char* braces, attr_t match_attr, attr_t error_attr) {
+    (void)highlight_match_braces_cancellable(s, attrs, cursor_pos, braces, match_attr, error_attr,
+                                             NULL, NULL);
 }
 
 ic_private ssize_t find_matching_brace(const char* s, ssize_t cursor_pos, const char* braces,

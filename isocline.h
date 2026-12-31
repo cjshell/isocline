@@ -1129,6 +1129,10 @@ void ic_highlight(ic_highlight_env_t* henv, long pos, long count, const char* st
 /// Return true if the byte range [start, end) intersects the displayed input.
 bool ic_highlight_is_visible(const ic_highlight_env_t* henv, long start, long end);
 
+/// Return true if newer input preempted this highlight pass and the callback
+/// should return early.
+bool ic_stop_highlighting(const ic_highlight_env_t* henv);
+
 /// Exclude one character from automatic brace matching.
 void ic_highlight_brace_skip(ic_highlight_env_t* henv, long pos);
 
@@ -1831,8 +1835,8 @@ bool ic_set_completion_poll(ic_completion_env_t* cenv, ic_completion_poll_fun_t*
 /// Do we have already some completions?
 bool ic_has_completions(const ic_completion_env_t* cenv);
 
-/// Do we already have enough completions and should we return if possible? (for
-/// improved latency)
+/// Return true if the completer has enough candidates or if newer input
+/// preempted a passive suggestion, so the callback should return early.
 bool ic_stop_completing(const ic_completion_env_t* cenv);
 
 /// Primitive completion, cannot be used with most transformers (like
@@ -2206,6 +2210,9 @@ static inline size_t to_size_t(ssize_t sz) {
 static inline ssize_t to_ssize_t(size_t sz) {
     return (sz <= SIZE_MAX / 2 ? (ssize_t)sz : 0);
 }
+
+// Callback that returns true when pending input should stop a speculative pass.
+typedef bool(ic_cancel_check_fun_t)(void* arg);
 
 ic_private void ic_memmove(void* dest, const void* src, ssize_t n);
 ic_private void ic_memcpy(void* dest, const void* src, ssize_t n);
@@ -2962,6 +2969,20 @@ ic_private buffer_mode_t term_set_buffer_mode(term_t* term, buffer_mode_t mode);
 // Keep the terminal update buffered until the matching end call.
 ic_private void term_begin_update(term_t* term);
 ic_private void term_end_update(term_t* term);
+
+typedef struct term_frame_state_s {
+    ssize_t buf_len;
+    attr_t attr;
+    bool line_state_tracked;
+    bool line_has_visible;
+    bool cursor_state_tracked;
+    bool cursor_at_line_start;
+} term_frame_state_t;
+
+// Buffer one frame in memory so the caller can commit or discard it without writing to fd_out.
+ic_private void term_begin_frame(term_t* term, term_frame_state_t* saved);
+ic_private void term_commit_frame(term_t* term);
+ic_private void term_abort_frame(term_t* term, const term_frame_state_t* saved);
 
 ic_private void term_write_n(term_t* term, const char* s, ssize_t n);
 ic_private void term_write(term_t* term, const char* s);
@@ -5086,6 +5107,11 @@ ic_private ssize_t completions_generate(struct ic_env_s* env, completions_t* cms
                                         ssize_t pos, ssize_t max);
 ic_private ssize_t completions_generate_hint(struct ic_env_s* env, completions_t* cms,
                                              const char* input, ssize_t pos, ssize_t max);
+ic_private ssize_t completions_generate_hint_cancellable(struct ic_env_s* env, completions_t* cms,
+                                                         const char* input, ssize_t pos,
+                                                         ssize_t max,
+                                                         ic_cancel_check_fun_t* cancel_check,
+                                                         void* cancel_arg, bool* was_cancelled);
 ic_private void completions_set_completer(completions_t* cms, ic_completer_fun_t* completer,
                                           void* arg);
 ic_private const char* completions_get_display(completions_t* cms, ssize_t index,
@@ -5739,9 +5765,14 @@ static bool filename_complete_indir(ic_completion_env_t* cenv, stringbuf_t* dir,
     dir_cursor d = 0;
     dir_entry entry;
     bool cont = true;
+    unsigned int scanned = 0;
     bool opened = os_findfirst(cenv->env->mem, sbuf_string(dir), &d, &entry);
     if (opened) {
         do {
+            if ((++scanned & 63U) == 0 && ic_stop_completing(cenv)) {
+                cont = false;
+                break;
+            }
             const char* name = os_direntry_name(&entry);
             if (name != NULL && strcmp(name, ".") != 0 && strcmp(name, "..") != 0 &&
                 ic_istarts_with(name, base_prefix)) {
@@ -5814,6 +5845,9 @@ static void filename_completer(ic_completion_env_t* cenv, const char* prefix) {
             const char* next;
             const char* root = fclosure->roots;
             while (root != NULL) {
+                if (ic_stop_completing(cenv)) {
+                    break;
+                }
                 sbuf_clear(root_dir);
                 next = strchr(root, ';');
                 if (next == NULL) {
@@ -6000,7 +6034,28 @@ struct completions_s {
     void* poll_arg;
     bool adds_candidates;
     bool regenerating;
+    ic_cancel_check_fun_t* cancel_check;
+    void* cancel_arg;
+    bool cancelled;
+    unsigned int cancel_poll_counter;
 };
+
+static bool completions_check_cancelled(completions_t* cms, bool force_check) {
+    if (cms == NULL || cms->cancel_check == NULL) {
+        return false;
+    }
+    if (cms->cancelled) {
+        return true;
+    }
+    if (!force_check && (++cms->cancel_poll_counter & 7U) != 0) {
+        return false;
+    }
+    if (cms->cancel_check(cms->cancel_arg)) {
+        cms->cancelled = true;
+        return true;
+    }
+    return false;
+}
 
 static void default_filename_completer(ic_completion_env_t* cenv, const char* prefix);
 
@@ -6249,7 +6304,7 @@ static bool completions_prepare_index(completions_t* cms) {
 ic_private bool completions_add(completions_t* cms, const char* replacement, const char* display,
                                 const char* help, const char* source, ssize_t delete_before,
                                 ssize_t delete_after) {
-    if (cms->completer_max <= 0) {
+    if (cms->completer_max <= 0 || completions_check_cancelled(cms, false)) {
         return false;
     }
 
@@ -6532,7 +6587,14 @@ ic_public bool ic_has_completions(const ic_completion_env_t* cenv) {
 }
 
 ic_public bool ic_stop_completing(const ic_completion_env_t* cenv) {
-    return (cenv == NULL ? true : cenv->env->completions->completer_max <= 0);
+    if (cenv == NULL) {
+        return true;
+    }
+    completions_t* cms = cenv->env->completions;
+    if (cms->completer_max <= 0) {
+        return true;
+    }
+    return completions_check_cancelled(cms, true);
 }
 
 static ssize_t completion_apply(completion_t* cm, stringbuf_t* sbuf, ssize_t pos) {
@@ -6777,7 +6839,11 @@ ic_public void ic_set_default_completer(ic_completer_fun_t* completer, void* arg
 
 static ssize_t completions_generate_internal(struct ic_env_s* env, completions_t* cms,
                                              const char* input, ssize_t pos, ssize_t max,
-                                             bool is_hint) {
+                                             bool is_hint, ic_cancel_check_fun_t* cancel_check,
+                                             void* cancel_arg, bool* was_cancelled) {
+    if (was_cancelled != NULL) {
+        *was_cancelled = false;
+    }
     completions_clear(cms);
     if (cms->completer == NULL || input == NULL || ic_strlen(input) < pos) {
         return 0;
@@ -6802,31 +6868,60 @@ static ssize_t completions_generate_internal(struct ic_env_s* env, completions_t
     cms->completer_max = max;
     cms->input = mem_strdup(cms->mem, input);
     cms->input_pos = pos;
+    cms->cancel_check = cancel_check;
+    cms->cancel_arg = cancel_arg;
+    cms->cancelled = false;
+    cms->cancel_poll_counter = 0;
 
-    cms->completer(&cenv, prefix);
+    if (!completions_check_cancelled(cms, true)) {
+        cms->completer(&cenv, prefix);
+    }
+
+    const bool cancelled = cms->cancelled || completions_check_cancelled(cms, true);
+    cms->cancel_check = NULL;
+    cms->cancel_arg = NULL;
+    cms->cancelled = false;
+    cms->cancel_poll_counter = 0;
 
     if (prefix_alloc != NULL) {
         mem_free(cms->mem, prefix_alloc);
+    }
+    if (cancelled) {
+        completions_clear(cms);
+        if (was_cancelled != NULL) {
+            *was_cancelled = true;
+        }
+        return 0;
     }
     return completions_count(cms);
 }
 
 ic_private ssize_t completions_generate(struct ic_env_s* env, completions_t* cms, const char* input,
                                         ssize_t pos, ssize_t max) {
-    return completions_generate_internal(env, cms, input, pos, max, false);
+    return completions_generate_internal(env, cms, input, pos, max, false, NULL, NULL, NULL);
 }
 
 ic_private ssize_t completions_regenerate(struct ic_env_s* env, completions_t* cms,
                                           const char* input, ssize_t pos, ssize_t max) {
     cms->regenerating = true;
-    const ssize_t count = completions_generate_internal(env, cms, input, pos, max, false);
+    const ssize_t count =
+        completions_generate_internal(env, cms, input, pos, max, false, NULL, NULL, NULL);
     cms->regenerating = false;
     return count;
 }
 
 ic_private ssize_t completions_generate_hint(struct ic_env_s* env, completions_t* cms,
                                              const char* input, ssize_t pos, ssize_t max) {
-    return completions_generate_internal(env, cms, input, pos, max, true);
+    return completions_generate_internal(env, cms, input, pos, max, true, NULL, NULL, NULL);
+}
+
+ic_private ssize_t completions_generate_hint_cancellable(struct ic_env_s* env, completions_t* cms,
+                                                         const char* input, ssize_t pos,
+                                                         ssize_t max,
+                                                         ic_cancel_check_fun_t* cancel_check,
+                                                         void* cancel_arg, bool* was_cancelled) {
+    return completions_generate_internal(env, cms, input, pos, max, true, cancel_check, cancel_arg,
+                                         was_cancelled);
 }
 
 // The default completer when no completer is set
@@ -7093,8 +7188,17 @@ static inline editline_viewport_t editline_viewport_for(ssize_t input_rows, ssiz
 ic_private void highlight(alloc_t* mem, bbcode_t* bb, const char* s, attrbuf_t* attrs,
                           ic_highlight_fun_t* highlighter, void* arg, ssize_t visible_start,
                           ssize_t visible_end);
+ic_private bool highlight_cancellable(alloc_t* mem, bbcode_t* bb, const char* s, attrbuf_t* attrs,
+                                      ic_highlight_fun_t* highlighter, void* arg,
+                                      ssize_t visible_start, ssize_t visible_end,
+                                      ic_cancel_check_fun_t* cancel_check, void* cancel_arg);
 ic_private void highlight_match_braces(const char* s, attrbuf_t* attrs, ssize_t cursor_pos,
                                        const char* braces, attr_t match_attr, attr_t error_attr);
+ic_private bool highlight_match_braces_cancellable(const char* s, attrbuf_t* attrs,
+                                                   ssize_t cursor_pos, const char* braces,
+                                                   attr_t match_attr, attr_t error_attr,
+                                                   ic_cancel_check_fun_t* cancel_check,
+                                                   void* cancel_arg);
 ic_private ssize_t find_matching_brace(const char* s, ssize_t cursor_pos, const char* braces,
                                        bool* is_balanced);
 
@@ -7309,6 +7413,7 @@ typedef struct editor_s {
     int64_t idle_deadline_ms;            // shared idle deadline for the editor and nested menus
     int64_t refresh_deadline_ms;         // next prompt refresh tick
     int64_t status_message_deadline_ms;  // next delayed status refresh
+    int64_t refresh_defer_start_ms;      // monotonic time when deferral started
     ssize_t history_idx;                 // current index in the history
     bool last_arg_yank_active;           // whether yank-last-arg is cycling through history
     ssize_t last_arg_yank_history_idx;   // history index currently used for yank-last-arg
@@ -7442,6 +7547,7 @@ static void edit_insert_auto_indented_linefeed(ic_env_t* env, editor_t* eb);
 static bool edit_try_expand_abbreviation(ic_env_t* env, editor_t* eb, bool boundary_char_present,
                                          bool modification_started);
 static void edit_refresh(ic_env_t* env, editor_t* eb);
+static bool edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input);
 static void edit_refresh_hint(ic_env_t* env, editor_t* eb);
 static void redraw_prompt_prefix_lines(ic_env_t* env, editor_t* eb);
 static bool edit_handle_mouse_click(ic_env_t* env, editor_t* eb, const char* rendered_hint);
@@ -9052,7 +9158,10 @@ typedef struct refresh_info_s {
     ic_env_t* env;
     editor_t* eb;
     attrbuf_t* attrs;
+    const edit_scrollbar_t* scrollbar;
     bool in_extra;
+    bool preemptible;
+    bool aborted;
     ssize_t first_row;
     ssize_t last_row;
     ssize_t cursor_row;
@@ -9061,6 +9170,64 @@ typedef struct refresh_info_s {
     bool continuation_row;
     bool has_following_row;
 } refresh_info_t;
+
+// Force a completed frame at least once every 33 ms (~30 FPS) under continuous input.
+#define EDIT_REFRESH_MAX_DEFER_MS (33)
+
+typedef struct edit_cancel_ctx_s {
+    const ic_env_t* env;
+    const editor_t* eb;
+} edit_cancel_ctx_t;
+
+static bool edit_refresh_can_preempt(const ic_env_t* env, const editor_t* eb) {
+    if (env == NULL || eb == NULL || env->tty == NULL) {
+        return false;
+    }
+    if (!eb->main_key_dispatch || !eb->burst_key || eb->refresh_suppressed) {
+        return false;
+    }
+    if (eb->refresh_defer_start_ms > 0 &&
+        edit_monotonic_time_ms() - eb->refresh_defer_start_ms >= EDIT_REFRESH_MAX_DEFER_MS) {
+        return false;
+    }
+    return true;
+}
+
+static bool edit_refresh_should_preempt(const ic_env_t* env, const editor_t* eb) {
+    return edit_refresh_can_preempt(env, eb) && tty_input_pending(env->tty);
+}
+
+static bool edit_refresh_cancel_cb(void* arg) {
+    const edit_cancel_ctx_t* ctx = (const edit_cancel_ctx_t*)arg;
+    return ctx != NULL && edit_refresh_should_preempt(ctx->env, ctx->eb);
+}
+
+static void edit_mark_refresh_deferred(ic_env_t* env, editor_t* eb) {
+    sbuf_clear(eb->hint);
+    sbuf_clear(eb->hint_help);
+    if (eb->completion_auto_menu_visible) {
+        sbuf_clear(eb->extra);
+        eb->completion_auto_menu_visible = false;
+    }
+    completions_clear(env->completions);
+    if (eb->refresh_defer_start_ms == 0) {
+        eb->refresh_defer_start_ms = edit_monotonic_time_ms();
+    }
+    eb->refresh_deferred = true;
+}
+
+static ssize_t edit_generate_hint_completions(ic_env_t* env, editor_t* eb, const char* input,
+                                              ssize_t pos, ssize_t max, bool* was_cancelled) {
+    if (edit_refresh_can_preempt(env, eb)) {
+        edit_cancel_ctx_t ctx = {env, eb};
+        return completions_generate_hint_cancellable(env, env->completions, input, pos, max,
+                                                     &edit_refresh_cancel_cb, &ctx, was_cancelled);
+    }
+    if (was_cancelled != NULL) {
+        *was_cancelled = false;
+    }
+    return completions_generate_hint(env, env->completions, input, pos, max);
+}
 
 static void edit_render_inline_right_prompt(refresh_info_t* info, ssize_t row,
                                             ssize_t current_pos) {
@@ -9123,6 +9290,11 @@ static bool edit_refresh_rows_iter(const char* s, ssize_t row, ssize_t row_start
         return true;  // should not occur
     }
 
+    if (info->preemptible && (row & 3) == 0 && edit_refresh_should_preempt(info->env, info->eb)) {
+        info->aborted = true;
+        return true;
+    }
+
     const bool should_render = (row >= info->first_row);
     const bool row_is_continuation = (!info->in_extra ? info->continuation_row : false);
     const ssize_t logical_line = info->logical_line;
@@ -9174,8 +9346,8 @@ static bool edit_refresh_rows_iter(const char* s, ssize_t row, ssize_t row_start
         if (should_attempt_inline_right) {
             edit_render_inline_right_prompt(info, row, content_width);
         }
-        const edit_scrollbar_t* bar = &info->eb->input_scrollbar;
-        const bool show_scrollbar = (!info->in_extra && bar->rows > 0);
+        const edit_scrollbar_t* bar = info->scrollbar;
+        const bool show_scrollbar = (!info->in_extra && bar != NULL && bar->rows > 0);
         if (show_scrollbar) {
             // Clear old text between this row's content and the track before jumping columns.
             term_clear_to_end_of_line(term);
@@ -9205,18 +9377,22 @@ static bool edit_refresh_rows_iter(const char* s, ssize_t row, ssize_t row_start
     return (row >= info->last_row);
 }
 
-static void edit_refresh_rows(ic_env_t* env, editor_t* eb, stringbuf_t* input, attrbuf_t* attrs,
-                              ssize_t promptw, ssize_t cpromptw, bool in_extra, ssize_t first_row,
-                              ssize_t last_row, bool has_following_row, ssize_t cursor_row,
-                              ssize_t cursor_logical_line) {
+static bool edit_refresh_rows(ic_env_t* env, editor_t* eb, stringbuf_t* input, attrbuf_t* attrs,
+                              const edit_scrollbar_t* scrollbar, ssize_t promptw, ssize_t cpromptw,
+                              bool in_extra, ssize_t first_row, ssize_t last_row,
+                              bool has_following_row, ssize_t cursor_row,
+                              ssize_t cursor_logical_line, bool preemptible) {
     if (input == NULL) {
-        return;
+        return true;
     }
     refresh_info_t info;
     info.env = env;
     info.eb = eb;
     info.attrs = attrs;
+    info.scrollbar = scrollbar;
     info.in_extra = in_extra;
+    info.preemptible = preemptible;
+    info.aborted = false;
     info.first_row = first_row;
     info.last_row = last_row;
     info.cursor_row = cursor_row;
@@ -9226,6 +9402,7 @@ static void edit_refresh_rows(ic_env_t* env, editor_t* eb, stringbuf_t* input, a
     info.has_following_row = has_following_row;
     (void)sbuf_for_each_row(input, in_extra ? eb->termw : eb->inputw, promptw, cpromptw,
                             env->line_wrap_marker_width, &edit_refresh_rows_iter, &info, NULL);
+    return !info.aborted;
 }
 
 static bool sbuf_ends_with_newline(stringbuf_t* sbuf) {
@@ -9282,13 +9459,34 @@ static ssize_t input_offset_without_hint(ssize_t offset, ssize_t pos, ssize_t hi
     return offset - pos < hint_len ? pos : offset - hint_len;
 }
 
-static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
+static bool edit_refresh_match_braces(ic_env_t* env, editor_t* eb, ic_cancel_check_fun_t* cancel,
+                                      void* cancel_arg) {
+    if (env->no_bracematch) {
+        return true;
+    }
+    const attr_t match_attr = bbcode_style(env->bbcode, "ic-bracematch");
+    const attr_t error_attr = bbcode_style(env->bbcode, "ic-error");
+    const char* braces = ic_env_get_match_braces(env);
+    return highlight_match_braces_cancellable(sbuf_string(eb->input), eb->attrs, eb->pos, braces,
+                                              match_attr, error_attr, cancel, cancel_arg);
+}
+
+static bool edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     // Repainting can erase a terminal's native selection during the capture handoff.
     if (eb->mouse_terminal_selection_suspended) {
-        return;
+        return true;
     }
+    const bool preemptible = (!full_input && edit_refresh_can_preempt(env, eb));
+    if (!full_input && edit_refresh_should_preempt(env, eb)) {
+        edit_mark_refresh_deferred(env, eb);
+        return false;
+    }
+
+    const bool prev_replace_prompt_line_with_number = eb->replace_prompt_line_with_number;
+    const ssize_t prev_line_number_column_width = eb->line_number_column_width;
+    const ssize_t prev_inputw = eb->inputw;
+
     eb->replace_prompt_line_with_number = prompt_line_should_use_line_numbers(env, eb);
-    edit_set_rendered_hint_snapshot(eb, (sbuf_len(eb->hint) > 0 ? sbuf_string(eb->hint) : NULL));
     // The shell and its highlighter must see only editable text.
     stringbuf_t* decorated = NULL;
     ssize_t prefix_len = 0;
@@ -9314,6 +9512,7 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         sbuf_len(eb->hint) > 0
             ? sbuf_insert_at(display, sbuf_string(eb->hint), display_pos) - display_pos
             : 0;
+    bool hint_in_display = (hint_len > 0);
 
     const bool menu_active = (sbuf_len(eb->extra) > 0);
     ssize_t menu_status_pos = -1;
@@ -9372,6 +9571,10 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         break;
     }
 
+    if (!full_input && edit_refresh_should_preempt(env, eb)) {
+        goto abort_before_frame;
+    }
+
     const ssize_t rows = rows_input + rows_extra;
     const ssize_t cursor_row_for_display = (eb->force_linear_line_numbers ? -1 : rc.row);
     debug_msg(
@@ -9404,6 +9607,7 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         // Layout includes the hint. The shell reads only the editable text.
         if (hint_len > 0) {
             sbuf_delete_at(display, display_pos, hint_len);
+            hint_in_display = false;
             begin = input_offset_without_hint(begin, display_pos, hint_len);
             end = input_offset_without_hint(end, display_pos, hint_len);
         }
@@ -9414,12 +9618,18 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
             begin = input_offset_without_hint(begin, 0, prefix_len);
             end = input_offset_without_hint(end, 0, prefix_len);
         }
-        highlight(env->mem, env->bbcode, sbuf_string(eb->input), eb->attrs,
-                  (env->no_highlight ? NULL : env->highlighter), env->highlighter_arg, begin, end);
-        if (!env->no_bracematch) {
-            highlight_match_braces(
-                sbuf_string(eb->input), eb->attrs, eb->pos, ic_env_get_match_braces(env),
-                bbcode_style(env->bbcode, "ic-bracematch"), bbcode_style(env->bbcode, "ic-error"));
+        edit_cancel_ctx_t cancel_ctx = {env, eb};
+        ic_cancel_check_fun_t* cancel_fn = (preemptible ? &edit_refresh_cancel_cb : NULL);
+        if (!highlight_cancellable(env->mem, env->bbcode, sbuf_string(eb->input), eb->attrs,
+                                   (env->no_highlight ? NULL : env->highlighter),
+                                   env->highlighter_arg, begin, end, cancel_fn, &cancel_ctx)) {
+            goto abort_before_frame;
+        }
+        if (!edit_refresh_match_braces(env, eb, cancel_fn, &cancel_ctx)) {
+            goto abort_before_frame;
+        }
+        if (!full_input && edit_refresh_should_preempt(env, eb)) {
+            goto abort_before_frame;
         }
         if (decorated != NULL) {
             attrbuf_insert_at(eb->attrs, 0, prefix_len, attr_none());
@@ -9427,6 +9637,7 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
         }
         if (hint_len > 0) {
             (void)sbuf_insert_at(display, sbuf_string(eb->hint), display_pos);
+            hint_in_display = true;
             attrbuf_insert_at(eb->attrs, display_pos, hint_len,
                               bbcode_style(env->bbcode, "ic-hint"));
         }
@@ -9440,23 +9651,20 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     assert(visible_cursor_row >= 0 && visible_cursor_row < viewport.input_row_count);
     assert(view_rows >= 1 && (full_input || view_rows <= visible_termh));
 
-    edit_scrollbar_t* bar = &eb->input_scrollbar;
-    if (eb->inputw < eb->termw) {
-        if (bar->column != scrollbar_column || bar->rows != viewport.input_row_count) {
-            edit_scrollbar_release(env, eb, bar);
-        }
-        bar->in_input = true;
-        bar->column = scrollbar_column;
-        edit_scrollbar_layout(bar, viewport.input_row_count, viewport.input_row_count,
+    const bool show_input_scrollbar = (eb->inputw < eb->termw);
+    edit_scrollbar_t frame_scrollbar = eb->input_scrollbar;
+    if (show_input_scrollbar) {
+        frame_scrollbar.in_input = true;
+        frame_scrollbar.column = scrollbar_column;
+        edit_scrollbar_layout(&frame_scrollbar, viewport.input_row_count, viewport.input_row_count,
                               rows_input - viewport.input_row_count, first_input_row);
     } else {
-        edit_scrollbar_release(env, eb, bar);
-        bar->rows = 0;
-        bar->scroll_pending = false;
-        eb->input_scrollbar_cursor_query_attempted = false;
+        frame_scrollbar.rows = 0;
     }
 
-    // reduce flicker
+    // Stage the entire frame in memory so we can abort without writing partial output to fd_out.
+    term_frame_state_t term_frame;
+    term_begin_frame(env->term, &term_frame);
     buffer_mode_t bmode = term_set_buffer_mode(env->term, BUFFERED);
 
     // Back up from the cursor's physical row in the previous viewport. Logical row counts can be
@@ -9473,20 +9681,27 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
 
     // Render the input viewport and then any helper/menu rows. These regions are intentionally
     // non-contiguous in the logical layout when input rows above or below the cursor are hidden.
-    edit_refresh_rows(env, eb, display, eb->attrs, promptw, cpromptw, false, first_input_row,
-                      last_input_row, viewport.extra_row_count > 0, cursor_row_for_display,
-                      cursor_line_for_display);
+    if (!edit_refresh_rows(env, eb, display, eb->attrs, &frame_scrollbar, promptw, cpromptw, false,
+                           first_input_row, last_input_row, viewport.extra_row_count > 0,
+                           cursor_row_for_display, cursor_line_for_display, preemptible)) {
+        goto abort_in_frame;
+    }
     if (visible_extra_rows > 0) {
         assert(extra != NULL);
-        edit_refresh_rows(env, eb, extra, eb->attrs_extra, 0, 0, true, 0, visible_extra_rows - 1,
-                          visible_status_rows > 0, cursor_row_for_display, -1);
+        if (!edit_refresh_rows(env, eb, extra, eb->attrs_extra, NULL, 0, 0, true, 0,
+                               visible_extra_rows - 1, visible_status_rows > 0,
+                               cursor_row_for_display, -1, preemptible)) {
+            goto abort_in_frame;
+        }
     }
     if (visible_status_rows > 0) {
         // Preserve the status when a resize or a status update leaves too little room.
         assert(extra != NULL);
-        edit_refresh_rows(env, eb, extra, eb->attrs_extra, 0, 0, true, rc_extra.row,
-                          rc_extra.row + visible_status_rows - 1, false, cursor_row_for_display,
-                          -1);
+        if (!edit_refresh_rows(env, eb, extra, eb->attrs_extra, NULL, 0, 0, true, rc_extra.row,
+                               rc_extra.row + visible_status_rows - 1, false,
+                               cursor_row_for_display, -1, preemptible)) {
+            goto abort_in_frame;
+        }
     }
 
     ssize_t rrows = view_rows;
@@ -9506,12 +9721,35 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     const ssize_t actual_prompt_width = (rc.row == 0 ? promptw : cpromptw);
     term_right(env->term, rc.col + actual_prompt_width);
 
-    term_flush(env->term);
+    if (!full_input && edit_refresh_should_preempt(env, eb)) {
+        goto abort_in_frame;
+    }
 
+    edit_scrollbar_t* bar = &eb->input_scrollbar;
+    if (show_input_scrollbar) {
+        if (bar->column != scrollbar_column || bar->rows != viewport.input_row_count) {
+            edit_scrollbar_release(env, eb, bar);
+        }
+        bar->in_input = true;
+        bar->column = scrollbar_column;
+        edit_scrollbar_layout(bar, viewport.input_row_count, viewport.input_row_count,
+                              rows_input - viewport.input_row_count, first_input_row);
+    } else {
+        edit_scrollbar_release(env, eb, bar);
+        bar->rows = 0;
+        bar->scroll_pending = false;
+        eb->input_scrollbar_cursor_query_attempted = false;
+    }
+
+    term_commit_frame(env->term);
     (void)term_set_buffer_mode(env->term, bmode);
 
+    edit_set_rendered_hint_snapshot(eb, (sbuf_len(eb->hint) > 0 ? sbuf_string(eb->hint) : NULL));
+
     // Restore the editable input after rendering.
-    sbuf_delete_at(display, display_pos, hint_len);
+    if (hint_in_display) {
+        sbuf_delete_at(display, display_pos, hint_len);
+    }
     sbuf_free(decorated);
     sbuf_delete_at(eb->extra, 0, sbuf_len(eb->hint_help));
     attrbuf_clear(eb->attrs);
@@ -9537,10 +9775,30 @@ static void edit_refresh_impl(ic_env_t* env, editor_t* eb, bool full_input) {
     eb->view_menu_status_rows = visible_status_rows;
     eb->clear_to_end_on_refresh = false;
     eb->force_linear_line_numbers = false;
+    eb->refresh_defer_start_ms = 0;
+    return true;
+
+abort_in_frame:
+    term_abort_frame(env->term, &term_frame);
+    (void)term_set_buffer_mode(env->term, bmode);
+
+abort_before_frame:
+    eb->replace_prompt_line_with_number = prev_replace_prompt_line_with_number;
+    eb->line_number_column_width = prev_line_number_column_width;
+    eb->inputw = prev_inputw;
+    if (hint_in_display) {
+        sbuf_delete_at(display, display_pos, hint_len);
+    }
+    sbuf_free(decorated);
+    attrbuf_clear(eb->attrs);
+    attrbuf_clear(eb->attrs_extra);
+    sbuf_free(extra);
+    edit_mark_refresh_deferred(env, eb);
+    return false;
 }
 
 static void edit_refresh(ic_env_t* env, editor_t* eb) {
-    edit_refresh_impl(env, eb, false);
+    (void)edit_refresh_impl(env, eb, false);
 }
 
 static void edit_clear(ic_env_t* env, editor_t* eb) {
@@ -9755,7 +10013,15 @@ static void editor_append_hint_help(editor_t* eb, const char* help) {
 // completions exist, so one redraw shows both instead of a second redraw for the status.
 static void edit_refresh_with_status(ic_env_t* env, editor_t* eb) {
     if (eb->main_key_dispatch) {
+        if (edit_refresh_should_preempt(env, eb)) {
+            edit_mark_refresh_deferred(env, eb);
+            return;
+        }
         (void)edit_update_status_message(env, eb);
+        if (edit_refresh_should_preempt(env, eb)) {
+            edit_mark_refresh_deferred(env, eb);
+            return;
+        }
     }
     edit_refresh(env, eb);
 }
@@ -9769,13 +10035,10 @@ static void edit_refresh_hint(ic_env_t* env, editor_t* eb) {
     eb->refresh_pending = false;
 
     if (eb->main_key_dispatch) {
-        if (eb->burst_key && tty_input_pending(env->tty)) {
-            // More keys wait. Skip the hint, status, and redraw for this state: the main loop
-            // does them once the input is idle or before a key that needs them.
-            sbuf_clear(eb->hint);
-            sbuf_clear(eb->hint_help);
-            completions_clear(env->completions);
-            eb->refresh_deferred = true;
+        if (edit_refresh_should_preempt(env, eb)) {
+            // More keys wait. Skip the hint, status, and redraw for this state. The main loop
+            // runs them once the input is idle or before a key that needs them.
+            edit_mark_refresh_deferred(env, eb);
             return;
         }
         eb->refresh_deferred = false;
@@ -9810,14 +10073,19 @@ static void edit_refresh_hint(ic_env_t* env, editor_t* eb) {
         return;
     }
 
-    if (env->hint_delay > 0) {
-        // refresh without hint first
-        edit_refresh(env, eb);
+    // Refresh without a hint first. Stop early if new input preempted the draw.
+    if (env->hint_delay > 0 && !edit_refresh_impl(env, eb, false)) {
+        return;
     }
 
-    // and see if we can construct a hint (displayed after a delay)
+    // Build a hint and stop immediately if another key arrives during completion.
+    bool cancelled = false;
     ssize_t count =
-        completions_generate_hint(env, env->completions, sbuf_string(eb->input), eb->pos, 2);
+        edit_generate_hint_completions(env, eb, sbuf_string(eb->input), eb->pos, 2, &cancelled);
+    if (cancelled || edit_refresh_should_preempt(env, eb)) {
+        edit_mark_refresh_deferred(env, eb);
+        return;
+    }
     bool has_spell_completion =
         (count >= 1 && edit_completion_is_current_word_spell(env, eb, 0, NULL, NULL));
     if (count >= 1) {
@@ -9833,13 +10101,20 @@ static void edit_refresh_hint(ic_env_t* env, editor_t* eb) {
                     ssize_t pos = eb->pos;
                     const char* extra_hint = hint;
                     do {
+                        if (edit_refresh_should_preempt(env, eb)) {
+                            cancelled = true;
+                            break;
+                        }
                         ssize_t newpos = sbuf_insert_at(sb, extra_hint, pos);
                         if (newpos <= pos) {
                             break;
                         }
                         pos = newpos;
-                        count = completions_generate_hint(env, env->completions, sbuf_string(sb),
-                                                          pos, 2);
+                        count = edit_generate_hint_completions(env, eb, sbuf_string(sb), pos, 2,
+                                                               &cancelled);
+                        if (cancelled) {
+                            break;
+                        }
                         if (count == 1) {
                             const char* extra_help = NULL;
                             extra_hint = completions_get_hint(env->completions, 0, &extra_help);
@@ -9850,6 +10125,10 @@ static void edit_refresh_hint(ic_env_t* env, editor_t* eb) {
                         }
                     } while (count == 1);
                     sbuf_free(sb);
+                    if (cancelled || edit_refresh_should_preempt(env, eb)) {
+                        edit_mark_refresh_deferred(env, eb);
+                        return;
+                    }
                 }
             }
         }
@@ -14270,7 +14549,9 @@ static const char* const k_history_menu_footer =
     "[ic-diminish](↑↓/wheel:navigate shift+↑/↓:page enter:run tab:edit alt+c:case "
     "alt+d:directory alt+n:nested alt+p:parents alt+s:sort ctrl+j:resize esc:cancel)[/]";
 
-static bool edit_key_is_burst_edit(code_t c);
+static bool edit_key_is_query_burst(code_t c) {
+    return c == KEY_BACKSP || code_is_unicode(c, NULL);
+}
 
 static void edit_history_fuzzy_search(ic_env_t* env, editor_t* eb, char* initial) {
     // Share the Up/Down snapshot: reopening the search reuses it while the history is unchanged.
@@ -14697,7 +14978,7 @@ again:;
             if (!edit_menu_read_key(env, eb, &next_c)) {
                 break;
             }
-            if (edit_key_is_burst_edit(next_c)) {
+            if (edit_key_is_query_burst(next_c)) {
                 const edit_menu_input_t next_change =
                     edit_menu_handle_input(env, eb, next_c, &menu_session, match_count,
                                            last_display_count, last_max_scroll, &scroll_offset,
@@ -15975,8 +16256,13 @@ static void edit_refresh_completion_auto_menu(ic_env_t* env, editor_t* eb, bool 
 
     // Passive suggestions run on every edit. Use hint semantics to let completers reuse
     // caches and defer process launches until Tab, while retaining the full menu budget.
-    const ssize_t count = completions_generate_hint(env, env->completions, sbuf_string(eb->input),
-                                                    eb->pos, IC_MAX_COMPLETIONS_TO_TRY);
+    bool cancelled = false;
+    const ssize_t count = edit_generate_hint_completions(env, eb, sbuf_string(eb->input), eb->pos,
+                                                         IC_MAX_COMPLETIONS_TO_TRY, &cancelled);
+    if (cancelled || edit_refresh_should_preempt(env, eb)) {
+        edit_mark_refresh_deferred(env, eb);
+        return;
+    }
     // A sole candidate that already matches the replaced text has nothing to offer.
     if (count <= 0 || (count == 1 && edit_completion_matches_input(env, eb, 0))) {
         eb->completion_menu_maximized = false;
@@ -16024,6 +16310,11 @@ static void edit_refresh_completion_auto_menu(ic_env_t* env, editor_t* eb, bool 
     (void)sbuf_append(eb->extra, header);
     const ssize_t items_start = sbuf_len(eb->extra);
     for (ssize_t idx = 0; idx < visible; idx++) {
+        if ((idx & 3) == 0 && edit_refresh_should_preempt(env, eb)) {
+            sbuf_clear(eb->extra);
+            edit_mark_refresh_deferred(env, eb);
+            return;
+        }
         editor_append_completion(env, eb, idx, width, false);
         (void)sbuf_append(eb->extra, "\n");
     }
@@ -16031,18 +16322,23 @@ static void edit_refresh_completion_auto_menu(ic_env_t* env, editor_t* eb, bool 
     edit_menu_append_scrollbar(env, eb, &scrollbar, items_start, &window);
     edit_menu_append_scroll_hint(eb->extra, count, visible, window.scroll_offset);
     (void)sbuf_append(eb->extra, footer);
+    if (edit_refresh_should_preempt(env, eb)) {
+        sbuf_clear(eb->extra);
+        edit_mark_refresh_deferred(env, eb);
+        return;
+    }
     eb->completion_auto_menu_rows = edit_menu_rendered_rows(env, eb, sbuf_string(eb->extra));
     eb->completion_auto_menu_visible = true;
     const bool delayed = delay_hint && env->hint_delay > 0 &&
                          !edit_completion_is_current_word_spell(env, eb, 0, NULL, NULL);
-    if (delayed) {
-        edit_refresh(env, eb);
+    if (delayed && !edit_refresh_impl(env, eb, false)) {
+        return;
     }
     if (hint != NULL) {
         sbuf_replace(eb->hint, hint);
     }
     if (!delayed) {
-        edit_refresh(env, eb);
+        (void)edit_refresh_impl(env, eb, false);
     }
 }
 
@@ -16296,6 +16592,8 @@ static bool edit_recompute_completion_list(ic_env_t* env, editor_t* eb, ssize_t*
 }
 
 static void edit_completion_menu(ic_env_t* env, editor_t* eb, ssize_t selected) {
+    eb->main_key_dispatch = false;
+    eb->burst_key = false;
     ssize_t count = completions_count(env->completions);
     if (count <= 0 && !completions_awaits_candidates(env->completions)) {
         sbuf_clear(eb->extra);
@@ -16835,6 +17133,8 @@ static bool edit_activate_completion_auto_menu_on_click(ic_env_t* env, editor_t*
 }
 
 static void edit_generate_completions(ic_env_t* env, editor_t* eb, bool autotab) {
+    eb->main_key_dispatch = false;
+    eb->burst_key = false;
     debug_msg("edit: complete: %zd: %s\n", eb->pos, sbuf_string(eb->input));
     if (eb->pos < 0) {
         return;
@@ -18253,9 +18553,19 @@ static bool edit_update_status_message(ic_env_t* env, editor_t* eb) {
     return changed;
 }
 
-// Text keys and backspace only edit the buffer. A burst of them can share one redraw.
-static bool edit_key_is_burst_edit(code_t c) {
-    return c == KEY_BACKSP || code_is_unicode(c, NULL);
+// Simple editing and backward-motion keys do not read hints or layout. A burst of them can share
+// one redraw. Keys rebound to other actions or mouse toggles flush first and run non-preemptibly.
+static bool edit_key_is_burst_edit(const ic_env_t* env, code_t c) {
+    if (edit_key_is_mouse_toggle_binding(env, c)) {
+        return false;
+    }
+    ic_key_action_t action = IC_KEY_ACTION_NONE;
+    if (key_binding_lookup_action(env, c, &action)) {
+        return action == IC_KEY_ACTION_DELETE_BACKWARD || action == IC_KEY_ACTION_DELETE_FORWARD ||
+               action == IC_KEY_ACTION_CURSOR_LEFT;
+    }
+    return c == KEY_BACKSP || c == KEY_DEL || c == KEY_LEFT || c == KEY_CTRL_B ||
+           code_is_unicode(c, NULL);
 }
 
 // Do the hint, status, and redraw that typed-ahead keys postponed.
@@ -18267,6 +18577,7 @@ static void edit_flush_deferred_refresh(ic_env_t* env, editor_t* eb) {
     eb->burst_key = false;
     edit_refresh_hint(env, eb);
     eb->refresh_deferred = false;
+    eb->refresh_defer_start_ms = 0;
     eb->main_key_dispatch = false;
     // As the loop top does after an edit: a delayed hint redraw has not shown the status.
     if (edit_update_status_message(env, eb)) {
@@ -18472,6 +18783,8 @@ static char* edit_line(ic_env_t* env, const char* prompt_text, const char* inlin
     }
 
     const code_t c = edit_read_keys(env, &eb, initial_requests_submit, false);
+    eb.main_key_dispatch = false;
+    eb.burst_key = false;
     const bool idle_timeout_received = c == KEY_NONE;
     const bool ctrl_d_pressed = c == KEY_CTRL_D;
     const bool stop_event_received = c == KEY_EVENT_STOP;
@@ -18627,8 +18940,24 @@ edit_loop_entry:
                     eb->input_scrollbar_cursor_query_attempted = true;
                     (void)edit_query_screen_cursor_pos(env, eb);
                 }
-                if (env->idle_timeout > 0 || eb->status_message_refresh_pending ||
-                    edit_prompt_refresh_enabled(env)) {
+                if (eb->refresh_deferred && !eb->refresh_suppressed) {
+                    // Never block while a draw is deferred. Queued bytes may be a discarded
+                    // terminal reply that produces no key.
+                    if (tty_read_timeout(env->tty, 0, &c)) {
+                        if (c != KEY_EVENT_RESIZE && c != KEY_EVENT_READLINE) {
+                            edit_note_input_activity(env, eb);
+                            hint_delay_satisfied = false;
+                            if (env->hint_delay > 0 && sbuf_len(eb->hint) > 0) {
+                                sbuf_clear(eb->hint);
+                                sbuf_clear(eb->hint_help);
+                            }
+                        }
+                    } else {
+                        edit_flush_deferred_refresh(env, eb);
+                        continue;
+                    }
+                } else if (env->idle_timeout > 0 || eb->status_message_refresh_pending ||
+                           edit_prompt_refresh_enabled(env)) {
                     while (true) {
                         // A negative wait blocks until input arrives.
                         long idle_remaining =
@@ -18760,7 +19089,7 @@ edit_loop_entry:
 
             if (!eb->refresh_suppressed) {
                 const bool vi_normal = (env->vi_mode_enabled && eb->vi_mode == IC_VI_MODE_NORMAL);
-                const bool burst_key = !vi_normal && edit_key_is_burst_edit(c);
+                const bool burst_key = !vi_normal && edit_key_is_burst_edit(env, c);
                 if (eb->refresh_deferred && !burst_key) {
                     // Other keys may read the hint, menus, or screen layout: draw first.
                     edit_flush_deferred_refresh(env, eb);
@@ -18869,10 +19198,18 @@ edit_loop_entry:
                 eb->request_submit = true;
                 submit_after_key = false;
             }
-            if (env->editor_callback != NULL &&
-                env->editor_callback(IC_EDITOR_KEY, tty_editor_key(env->tty, c), env->editor_arg)) {
-                mem_free(eb->mem, pending_hint);
-                continue;
+            if (env->editor_callback != NULL) {
+                const bool saved_main_dispatch = eb->main_key_dispatch;
+                const bool saved_burst_key = eb->burst_key;
+                eb->main_key_dispatch = false;
+                eb->burst_key = false;
+                const code_t editor_key = tty_editor_key(env->tty, c);
+                if (env->editor_callback(IC_EDITOR_KEY, editor_key, env->editor_arg)) {
+                    mem_free(eb->mem, pending_hint);
+                    continue;
+                }
+                eb->main_key_dispatch = saved_main_dispatch;
+                eb->burst_key = saved_burst_key;
             }
 
             if (env->vi_mode_enabled && edit_vi_handle_key(env, eb, c)) {
@@ -19171,6 +19508,8 @@ edit_loop_entry:
         (void)edit_expand_abbreviation_if_needed(env, eb, false);
         c = KEY_ENTER;
     }
+    eb->main_key_dispatch = false;
+    eb->burst_key = false;
     return c;
 }
 /* End edit/editline_loop.c */
@@ -19716,14 +20055,42 @@ struct ic_highlight_env_s {
     ssize_t visible_end;
     bbcode_t* bbcode;
     alloc_t* mem;
+    ic_cancel_check_fun_t* cancel_check;
+    void* cancel_arg;
+    bool* cancelled;
+    unsigned int* cancel_poll_counter;
 };
 
-ic_private void highlight(alloc_t* mem, bbcode_t* bb, const char* s, attrbuf_t* attrs,
-                          ic_highlight_fun_t* highlighter, void* arg, ssize_t visible_start,
-                          ssize_t visible_end) {
+static bool highlight_check_cancelled(const ic_highlight_env_t* henv, bool force_check) {
+    if (henv == NULL || henv->cancel_check == NULL || henv->cancelled == NULL) {
+        return false;
+    }
+    if (*henv->cancelled) {
+        return true;
+    }
+    if (!force_check && henv->cancel_poll_counter != NULL &&
+        (++(*henv->cancel_poll_counter) & 7U) != 0) {
+        return false;
+    }
+    if (henv->cancel_check(henv->cancel_arg)) {
+        *henv->cancelled = true;
+        return true;
+    }
+    return false;
+}
+
+ic_private bool highlight_cancellable(alloc_t* mem, bbcode_t* bb, const char* s, attrbuf_t* attrs,
+                                      ic_highlight_fun_t* highlighter, void* arg,
+                                      ssize_t visible_start, ssize_t visible_end,
+                                      ic_cancel_check_fun_t* cancel_check, void* cancel_arg) {
     const ssize_t len = ic_strlen(s);
     if (len <= 0) {
-        return;
+        return true;
+    }
+    bool cancelled = false;
+    unsigned int poll_counter = 0;
+    if (cancel_check != NULL && cancel_check(cancel_arg)) {
+        return false;
     }
     attrbuf_set_at(attrs, 0, len, attr_none());  // fill to length of s
     if (highlighter != NULL) {
@@ -19735,8 +20102,23 @@ ic_private void highlight(alloc_t* mem, bbcode_t* bb, const char* s, attrbuf_t* 
         henv.visible_end = (visible_end < 0 ? len : visible_end);
         henv.bbcode = bb;
         henv.mem = mem;
+        henv.cancel_check = cancel_check;
+        henv.cancel_arg = cancel_arg;
+        henv.cancelled = &cancelled;
+        henv.cancel_poll_counter = &poll_counter;
         (*highlighter)(&henv, s, arg);
     }
+    if (!cancelled && cancel_check != NULL && cancel_check(cancel_arg)) {
+        cancelled = true;
+    }
+    return !cancelled;
+}
+
+ic_private void highlight(alloc_t* mem, bbcode_t* bb, const char* s, attrbuf_t* attrs,
+                          ic_highlight_fun_t* highlighter, void* arg, ssize_t visible_start,
+                          ssize_t visible_end) {
+    (void)highlight_cancellable(mem, bb, s, attrs, highlighter, arg, visible_start, visible_end,
+                                NULL, NULL);
 }
 
 // A negative `len` counts Unicode characters from `pos`.
@@ -19763,8 +20145,13 @@ ic_public bool ic_highlight_is_visible(const ic_highlight_env_t* henv, long star
            start < henv->visible_end && end > henv->visible_start;
 }
 
+ic_public bool ic_stop_highlighting(const ic_highlight_env_t* henv) {
+    return henv == NULL || highlight_check_cancelled(henv, true);
+}
+
 ic_public void ic_highlight(ic_highlight_env_t* henv, long pos, long count, const char* style) {
-    if (henv == NULL || style == NULL || style[0] == 0 || pos < 0) {
+    if (henv == NULL || style == NULL || style[0] == 0 || pos < 0 ||
+        highlight_check_cancelled(henv, false)) {
         return;
     }
     ssize_t len = count;
@@ -19775,7 +20162,8 @@ ic_public void ic_highlight(ic_highlight_env_t* henv, long pos, long count, cons
 }
 
 ic_public void ic_highlight_brace_skip(ic_highlight_env_t* henv, long pos) {
-    if (henv == NULL || pos < 0 || pos >= henv->input_len) {
+    if (henv == NULL || pos < 0 || pos >= henv->input_len ||
+        highlight_check_cancelled(henv, false)) {
         return;
     }
     attrbuf_brace_skip_at_set(henv->attrs, pos);
@@ -19790,7 +20178,8 @@ typedef struct brace_s {
 } brace_t;
 
 ic_public void ic_highlight_formatted(ic_highlight_env_t* henv, const char* s, const char* fmt) {
-    if (s == NULL || s[0] == 0 || fmt == NULL) {
+    if (henv == NULL || s == NULL || s[0] == 0 || fmt == NULL ||
+        highlight_check_cancelled(henv, true)) {
         return;
     }
     attrbuf_t* attrs = attrbuf_new(henv->mem);
@@ -19812,13 +20201,19 @@ ic_public void ic_highlight_formatted(ic_highlight_env_t* henv, const char* s, c
     attrbuf_free(attrs);
 }
 
-ic_private void highlight_match_braces(const char* s, attrbuf_t* attrs, ssize_t cursor_pos,
-                                       const char* braces, attr_t match_attr, attr_t error_attr) {
+ic_private bool highlight_match_braces_cancellable(const char* s, attrbuf_t* attrs,
+                                                   ssize_t cursor_pos, const char* braces,
+                                                   attr_t match_attr, attr_t error_attr,
+                                                   ic_cancel_check_fun_t* cancel_check,
+                                                   void* cancel_arg) {
     brace_t open[MAX_NESTING + 1];
     ssize_t nesting = 0;
     const ssize_t brace_len = ic_strlen(braces);
     const ssize_t len = ic_strlen(s);
     for (ssize_t i = 0; i < len; i++) {
+        if (cancel_check != NULL && (i & 4095) == 0 && cancel_check(cancel_arg)) {
+            return false;
+        }
         if (attrbuf_brace_skip_at(attrs, i)) {
             continue;
         }
@@ -19827,7 +20222,7 @@ ic_private void highlight_match_braces(const char* s, attrbuf_t* attrs, ssize_t 
         for (ssize_t b = 0; b < brace_len; b += 2) {
             if (c == braces[b]) {
                 if (nesting >= MAX_NESTING) {
-                    return;  // give up
+                    return true;  // give up
                 }
                 open[nesting].close = braces[b + 1];
                 open[nesting].pos = i;
@@ -19870,6 +20265,13 @@ ic_private void highlight_match_braces(const char* s, attrbuf_t* attrs, ssize_t 
         }
     }
     // note: don't mark further unmatched open braces as in error
+    return true;
+}
+
+ic_private void highlight_match_braces(const char* s, attrbuf_t* attrs, ssize_t cursor_pos,
+                                       const char* braces, attr_t match_attr, attr_t error_attr) {
+    (void)highlight_match_braces_cancellable(s, attrs, cursor_pos, braces, match_attr, error_attr,
+                                             NULL, NULL);
 }
 
 ic_private ssize_t find_matching_brace(const char* s, ssize_t cursor_pos, const char* braces,
@@ -29732,6 +30134,7 @@ struct term_s {
     buffer_mode_t bufmode;      // buffer mode
     stringbuf_t* buf;           // buffer for buffered output
     unsigned int update_depth;  // number of active synchronized updates
+    unsigned int frame_depth;   // number of active staged frames
     bool track_output;          // track visible output for prompt newline detection
     bool line_state_tracked;    // have we tracked output since last reset?
     bool line_has_visible;      // visible content since last newline
@@ -30378,7 +30781,7 @@ ic_private void term_write_n(term_t* term, const char* s, ssize_t n) {
 }
 
 ic_private void term_flush(term_t* term) {
-    if (term->update_depth == 0 && sbuf_len(term->buf) > 0) {
+    if (term->update_depth == 0 && term->frame_depth == 0 && sbuf_len(term->buf) > 0) {
         (void)term_write_direct(term, sbuf_string(term->buf), sbuf_len(term->buf));
         sbuf_clear(term->buf);
     }
@@ -30400,6 +30803,41 @@ ic_private void term_end_update(term_t* term) {
     }
 }
 
+ic_private void term_begin_frame(term_t* term, term_frame_state_t* saved) {
+    if (saved != NULL) {
+        saved->buf_len = sbuf_len(term->buf);
+        saved->attr = term->attr;
+        saved->line_state_tracked = term->line_state_tracked;
+        saved->line_has_visible = term->line_has_visible;
+        saved->cursor_state_tracked = term->cursor_state_tracked;
+        saved->cursor_at_line_start = term->cursor_at_line_start;
+    }
+    term->frame_depth++;
+}
+
+ic_private void term_commit_frame(term_t* term) {
+    assert(term->frame_depth > 0);
+    if (--term->frame_depth == 0) {
+        term_flush(term);
+    }
+}
+
+ic_private void term_abort_frame(term_t* term, const term_frame_state_t* saved) {
+    assert(term->frame_depth > 0);
+    term->frame_depth--;
+    if (saved != NULL) {
+        const ssize_t cur_len = sbuf_len(term->buf);
+        if (cur_len > saved->buf_len) {
+            sbuf_delete_at(term->buf, saved->buf_len, cur_len - saved->buf_len);
+        }
+        term->attr = saved->attr;
+        term->line_state_tracked = saved->line_state_tracked;
+        term->line_has_visible = saved->line_has_visible;
+        term->cursor_state_tracked = saved->cursor_state_tracked;
+        term->cursor_at_line_start = saved->cursor_at_line_start;
+    }
+}
+
 ic_private buffer_mode_t term_set_buffer_mode(term_t* term, buffer_mode_t mode) {
     buffer_mode_t oldmode = term->bufmode;
     if (oldmode != mode) {
@@ -30412,6 +30850,9 @@ ic_private buffer_mode_t term_set_buffer_mode(term_t* term, buffer_mode_t mode) 
 }
 
 static void term_check_flush(term_t* term, bool contains_nl) {
+    if (term->update_depth > 0 || term->frame_depth > 0) {
+        return;
+    }
     if (term->bufmode == UNBUFFERED || sbuf_len(term->buf) > 4000 ||
         (term->bufmode == LINEBUFFERED && contains_nl)) {
         term_flush(term);

@@ -263,7 +263,8 @@ ic_public bool ic_resume_readline_terminal(void) {
     eb->view_first_row = 0;
     eb->view_rows = 1;
     eb->view_input_rows = 1;
-    edit_write_prompt(env, eb, 0, false, 0, 0, 0, false);
+    redraw_prompt_prefix_lines(env, eb);
+    edit_write_initial_prompt(env, eb);
     edit_refresh(env, eb);
     return true;
 }
@@ -385,12 +386,7 @@ ic_public bool ic_current_loop_advance_with_prompt(const char* new_buffer,
     eb->view_input_rows = 1;
 
     if (original_prompt != NULL) {
-        const char* prompt_text = sbuf_string(original_prompt);
-        mem_free(env->mem, (void*)eb->prompt_text);
-        eb->prompt_text = extract_last_prompt_line(env->mem, prompt_text);
-        eb->prompt_prefix_lines = print_prompt_prefix_lines(env, eb, prompt_text);
-        eb->prompt_begins_with_newline = (prompt_text[0] == '\n');
-        eb->replace_prompt_line_with_number = prompt_line_should_use_line_numbers(env, eb);
+        edit_set_prompt(env, eb, sbuf_string(original_prompt));
     } else if (eb->prompt_prefix_lines > 0) {
         redraw_prompt_prefix_lines(env, eb);
     }
@@ -398,7 +394,7 @@ ic_public bool ic_current_loop_advance_with_prompt(const char* new_buffer,
         eb->inline_right_text = original_inline_right;
         eb->inline_right_width = 0;
     }
-    edit_write_prompt(env, eb, 0, false, 0, 0, 0, false);
+    edit_write_initial_prompt(env, eb);
     edit_refresh(env, eb);
     sbuf_free(original_prompt);
     return true;
@@ -476,14 +472,7 @@ ic_public bool ic_current_loop_reset(const char* new_buffer, const char* new_pro
     }
 
     if (new_prompt != NULL) {
-        mem_free(env->mem, (void*)eb->prompt_text);
-
-        char* last_line_prompt = extract_last_prompt_line(env->mem, new_prompt);
-        eb->prompt_text = last_line_prompt;
-
-        eb->prompt_prefix_lines = print_prompt_prefix_lines(env, eb, new_prompt);
-        eb->prompt_begins_with_newline = (new_prompt[0] == '\n');
-        eb->replace_prompt_line_with_number = prompt_line_should_use_line_numbers(env, eb);
+        edit_set_prompt(env, eb, new_prompt);
     } else if (old_prompt_prefix_lines > 0) {
         // The display was fully cleared even when only the buffer or right prompt changed.
         redraw_prompt_prefix_lines(env, eb);
@@ -494,7 +483,7 @@ ic_public bool ic_current_loop_reset(const char* new_buffer, const char* new_pro
         eb->inline_right_width = 0;  // Will be recalculated
     }
 
-    edit_write_prompt(env, eb, 0, false, 0, 0, 0, false);
+    edit_write_initial_prompt(env, eb);
 
     if (edit_update_status_message(env, eb) && eb->refresh_suppressed) {
         eb->refresh_pending = true;

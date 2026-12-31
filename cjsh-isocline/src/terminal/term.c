@@ -263,7 +263,8 @@ ic_private void term_set_attr(term_t* term, attr_t attr) {
 }
 
 ic_private void term_clear_lines_to_end(term_t* term) {
-    term_write(term, "\r" IC_CSI "J");
+    // At the top left, tmux saves the screen in scrollback on ED. Erase the row first.
+    term_write(term, "\r" IC_CSI "K" IC_CSI "C" IC_CSI "J\r");
 }
 
 static void term_writef(term_t* term, const char* fmt, ...) {

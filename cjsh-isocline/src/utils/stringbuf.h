@@ -108,6 +108,11 @@ typedef struct rowcol_s {
     bool last_on_row;
 } rowcol_t;
 
+// A wrap marker must leave room for one double-width character.
+static inline ssize_t str_wrap_marker_width(ssize_t columns, ssize_t marker_width) {
+    return (columns > 0 && columns - marker_width < 2 ? 0 : marker_width);
+}
+
 // find row/col position
 ic_private ssize_t sbuf_get_pos_at_rc(stringbuf_t* sbuf, ssize_t termw, ssize_t promptw,
                                       ssize_t cpromptw, ssize_t wrap_marker_width, ssize_t row,
@@ -119,7 +124,8 @@ ic_private ssize_t sbuf_get_rc_at_pos(stringbuf_t* sbuf, ssize_t termw, ssize_t 
 
 ic_private ssize_t sbuf_get_wrapped_rc_at_pos(stringbuf_t* sbuf, ssize_t termw, ssize_t newtermw,
                                               ssize_t promptw, ssize_t cpromptw,
-                                              ssize_t wrap_marker_width, ssize_t pos, rowcol_t* rc);
+                                              ssize_t wrap_marker_width, ssize_t prompt_padding,
+                                              ssize_t pos, rowcol_t* rc);
 
 // row iteration
 typedef bool(row_fun_t)(const char* s, ssize_t row, ssize_t row_start, ssize_t row_len,

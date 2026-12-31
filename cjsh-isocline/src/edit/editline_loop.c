@@ -376,14 +376,7 @@ static char* edit_line(ic_env_t* env, const char* prompt_text, const char* inlin
 
     edit_set_bracketed_paste(env, true);
 
-    // Handle multi-line prompts: print prefix lines and use only the last line
-    // as the prompt
-    eb.prompt_prefix_lines = print_prompt_prefix_lines(env, &eb, original_prompt);
-    eb.prompt_begins_with_newline = (original_prompt[0] == '\n');
-    char* last_line_prompt = extract_last_prompt_line(env->mem, original_prompt);
-    eb.prompt_text = last_line_prompt;
-    eb.replace_prompt_line_with_number = prompt_line_should_use_line_numbers(env, &eb);
-
+    edit_set_prompt(env, &eb, original_prompt);
     eb.inline_right_text = inline_right_text;
 
     editstate_init(&eb.undo);
@@ -414,7 +407,7 @@ static char* edit_line(ic_env_t* env, const char* prompt_text, const char* inlin
         eb.attrs_extra = attrbuf_new(env->mem);
     }
 
-    edit_write_prompt(env, &eb, 0, false, 0, 0, 0, false);
+    edit_write_initial_prompt(env, &eb);
 
     // Force refresh if initial input was provided to display it immediately
     if (env->initial_input != NULL || inline_right_text != NULL || seeded_multiline_lines) {

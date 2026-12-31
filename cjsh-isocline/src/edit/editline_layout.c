@@ -31,26 +31,41 @@
 /* Prompt width, row and column positioning, and mouse clicks in the input.
    This file is included in editline.c. */
 
-static ssize_t compute_continuation_indent_target(ic_env_t* env, ssize_t promptw) {
+// Keep room for a double-width character and the wrap marker on each editable row.
+static bool edit_prefix_fits(const ic_env_t* env, ssize_t columns, ssize_t width) {
+    return width == 0 || width <= columns - env->line_wrap_marker_width - 2;
+}
+
+static ssize_t edit_primary_prompt_width(ic_env_t* env, const editor_t* eb) {
+    return bbcode_column_width(env->bbcode, eb->prompt_text) +
+           bbcode_column_width(env->bbcode, env->prompt_marker);
+}
+
+static ssize_t compute_continuation_indent_target(ic_env_t* env, const editor_t* eb,
+                                                  ssize_t promptw) {
     ssize_t cmarkerw = bbcode_column_width(env->bbcode, env->cprompt_marker);
+    if (!edit_prefix_fits(env, eb->termw, cmarkerw)) {
+        cmarkerw = 0;
+    }
     if (env->no_multiline_indent) {
         return cmarkerw;
     }
     return (promptw > cmarkerw ? promptw : cmarkerw);
 }
 
-static ssize_t estimate_line_number_column_width(const editor_t* eb) {
-    ssize_t baseline = (eb->cur_rows > 0 ? eb->cur_rows : 1);
-    ssize_t digits = 0;
-    ssize_t value = baseline;
-    while (value > 0) {
-        digits++;
-        value /= 10;
+static ssize_t edit_line_number_width(ssize_t line_count, ssize_t cursor_line, bool relative) {
+    ssize_t largest = line_count;
+    if (relative && cursor_line >= 0) {
+        // The current line keeps its absolute number.
+        const ssize_t below = line_count - cursor_line - 1;
+        largest = (cursor_line + 1 > below ? cursor_line + 1 : below);
     }
-    if (digits == 0) {
-        digits = 1;
+    ssize_t width = 3;  // One digit and "| ".
+    while (largest >= 10) {
+        width++;
+        largest /= 10;
     }
-    return digits + 2;  // account for "| " separator
+    return width;
 }
 
 static void edit_get_prompt_width(ic_env_t* env, editor_t* eb, bool in_extra, ssize_t* promptw,
@@ -59,17 +74,17 @@ static void edit_get_prompt_width(ic_env_t* env, editor_t* eb, bool in_extra, ss
         *promptw = 0;
         *cpromptw = 0;
     } else {
-        ssize_t textw = bbcode_column_width(env->bbcode, eb->prompt_text);
-        ssize_t markerw = bbcode_column_width(env->bbcode, env->prompt_marker);
-        ssize_t base_promptw = markerw + textw;
+        const ssize_t width = edit_primary_prompt_width(env, eb);
+        const ssize_t base_promptw = (edit_prefix_fits(env, eb->termw, width) ? width : 0);
 
-        ssize_t indent_target = compute_continuation_indent_target(env, base_promptw);
+        ssize_t indent_target = compute_continuation_indent_target(env, eb, base_promptw);
         ssize_t line_prefix_width = indent_target;
         if (line_numbers_enabled(env)) {
-            ssize_t cached_width =
-                (eb->line_number_column_width > 0 ? eb->line_number_column_width
-                                                  : estimate_line_number_column_width(eb));
-            if (cached_width > line_prefix_width) {
+            ssize_t cached_width = (eb->line_number_column_width > 0
+                                        ? eb->line_number_column_width
+                                        : edit_line_number_width(eb->cur_rows, -1, false));
+            if (cached_width > line_prefix_width &&
+                edit_prefix_fits(env, eb->termw, cached_width)) {
                 line_prefix_width = cached_width;
             }
         }

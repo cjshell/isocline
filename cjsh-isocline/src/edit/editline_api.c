@@ -68,7 +68,7 @@ ic_public bool ic_set_buffer(const char* buffer) {
 
     eb->modified = true;
 
-    if (!env->readline_terminal_suspended) {
+    if (!env->readline_terminal_suspended && !tty_in_widget_mode(env->tty)) {
         edit_refresh(env, eb);
     }
 
@@ -192,7 +192,7 @@ ic_public bool ic_set_cursor_pos(size_t pos) {
     }
 
     eb->pos = (ssize_t)pos;
-    if (!env->readline_terminal_suspended) {
+    if (!env->readline_terminal_suspended && !tty_in_widget_mode(env->tty)) {
         edit_refresh(env, eb);
     }
     return true;
@@ -226,6 +226,32 @@ ic_public bool ic_suspend_readline_terminal(void) {
     return true;
 }
 
+static void edit_restore_prompt(ic_env_t* env, editor_t* eb) {
+    term_reset_line_state(env->term);
+    term_start_of_line(env->term);
+    eb->cur_row = 0;
+    eb->cur_rows = 1;
+    eb->input_rows = 1;
+    eb->view_first_row = 0;
+    eb->view_rows = 1;
+    eb->view_input_rows = 1;
+    redraw_prompt_prefix_lines(env, eb);
+    edit_write_initial_prompt(env, eb);
+    edit_refresh(env, eb);
+}
+
+ic_public bool ic_set_readline_widget_mode(bool enable) {
+    ic_env_t* env = ic_get_env_if_initialized();
+    if (env == NULL || env->current_editor == NULL || env->readline_terminal_suspended ||
+        !tty_set_widget_mode(env->tty, enable)) {
+        return false;
+    }
+    if (!enable) {
+        edit_restore_prompt(env, env->current_editor);
+    }
+    return true;
+}
+
 ic_public bool ic_resume_readline_terminal(void) {
     ic_env_t* env = ic_get_env();
     if (env == NULL || env->current_editor == NULL || env->tty == NULL || env->term == NULL ||
@@ -235,7 +261,7 @@ ic_public bool ic_resume_readline_terminal(void) {
 
     editor_t* eb = env->current_editor;
     tty_adopt_external_modes(env->tty, true);
-    if (!tty_start_raw(env->tty)) {
+    if (!tty_start_editor(env->tty, env->editor_callback != NULL)) {
         return false;
     }
     term_start_raw(env->term);
@@ -255,17 +281,7 @@ ic_public bool ic_resume_readline_terminal(void) {
     env->suspended_mouse_reporting_enabled = false;
     env->suspended_focus_reporting_enabled = false;
 
-    term_reset_line_state(env->term);
-    term_start_of_line(env->term);
-    eb->cur_row = 0;
-    eb->cur_rows = 1;
-    eb->input_rows = 1;
-    eb->view_first_row = 0;
-    eb->view_rows = 1;
-    eb->view_input_rows = 1;
-    redraw_prompt_prefix_lines(env, eb);
-    edit_write_initial_prompt(env, eb);
-    edit_refresh(env, eb);
+    edit_restore_prompt(env, eb);
     return true;
 }
 
@@ -305,7 +321,11 @@ ic_public ic_readline_disposition_t ic_recursive_edit(void) {
     const bool dispatch = eb->main_key_dispatch;
     eb->request_submit = false;
     eb->request_interrupt = false;
+    const bool widget = ic_set_readline_widget_mode(false);
     const code_t key = edit_read_keys(env, eb, false, true);
+    if (widget) {
+        (void)ic_set_readline_widget_mode(true);
+    }
     eb->main_key_dispatch = dispatch;
     eb->request_submit = submit;
     eb->request_interrupt = interrupt;

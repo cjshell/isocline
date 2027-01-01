@@ -2376,6 +2376,9 @@ ic_private const char* ic_env_get_history_search_prompt(ic_env_t* env);
 ic_private const char* ic_env_get_command_palette_prompt(ic_env_t* env);
 ic_private bool ic_env_apply_line_wrap_marker(ic_env_t* env, const char* marker);
 
+// Replace an unknown mouse clicking mode with the default mode.
+ic_private ic_mouse_clicking_mode_t ic_normalize_mouse_clicking_mode(ic_mouse_clicking_mode_t mode);
+
 // Shared prompt rendering helpers
 ic_private void ic_emit_continuation_indent(ic_env_t* env, const char* prompt_text);
 
@@ -11384,25 +11387,13 @@ static void edit_format_mouse_enabled_status_hint(ic_env_t* env, bool include_di
     (void)ic_strncpy(buffer, (ssize_t)buflen, "Mouse clicking is enabled", (ssize_t)buflen - 1);
 }
 
-static ic_mouse_clicking_mode_t edit_normalize_mouse_mode(ic_mouse_clicking_mode_t mode) {
-    switch (mode) {
-        case IC_MOUSE_CLICKING_DISABLED:
-        case IC_MOUSE_CLICKING_SIMPLE:
-        case IC_MOUSE_CLICKING_SMART:
-        case IC_MOUSE_CLICKING_MENU_ONLY:
-            return mode;
-        default:
-            return IC_MOUSE_CLICKING_SMART;
-    }
-}
-
 static bool edit_mouse_mode_supports_editing_capture(ic_mouse_clicking_mode_t mode) {
-    const ic_mouse_clicking_mode_t normalized = edit_normalize_mouse_mode(mode);
+    const ic_mouse_clicking_mode_t normalized = ic_normalize_mouse_clicking_mode(mode);
     return (normalized == IC_MOUSE_CLICKING_SIMPLE || normalized == IC_MOUSE_CLICKING_SMART);
 }
 
 static bool edit_mouse_mode_is_menu_only(ic_mouse_clicking_mode_t mode) {
-    return (edit_normalize_mouse_mode(mode) == IC_MOUSE_CLICKING_MENU_ONLY);
+    return (ic_normalize_mouse_clicking_mode(mode) == IC_MOUSE_CLICKING_MENU_ONLY);
 }
 
 static bool edit_mouse_capture_should_be_enabled(const editor_t* eb) {
@@ -11876,7 +11867,7 @@ static void edit_reset_mouse_reporting_session(ic_env_t* env, editor_t* eb, bool
         default_enabled = env->mouse_reporting_enabled_by_default;
     }
 
-    eb->mouse_reporting_mode = edit_normalize_mouse_mode(mode);
+    eb->mouse_reporting_mode = ic_normalize_mouse_clicking_mode(mode);
     eb->mouse_reporting_manual_enabled =
         (default_enabled && edit_mouse_mode_supports_editing_capture(eb->mouse_reporting_mode));
     eb->mouse_reporting_auto_suspended = false;
@@ -11894,7 +11885,7 @@ static bool edit_enable_menu_mouse_scroll(ic_env_t* env) {
     }
 
     editor_t* eb = env->current_editor;
-    if (edit_normalize_mouse_mode(eb->mouse_reporting_mode) == IC_MOUSE_CLICKING_DISABLED) {
+    if (ic_normalize_mouse_clicking_mode(eb->mouse_reporting_mode) == IC_MOUSE_CLICKING_DISABLED) {
         return false;
     }
 
@@ -16642,13 +16633,15 @@ static void edit_completion_menu(ic_env_t* env, editor_t* eb, ssize_t selected) 
     ssize_t last_rows_visible = 0;
     ssize_t last_max_scroll_offset = 0;
     ssize_t last_header_rows = 1;
-    ssize_t count_displayed = count;
+    ssize_t count_displayed;
     code_t c = 0;
     ssize_t max_display_width;
 
 measure_candidates:
     max_display_width = edit_completions_max_width(env, count, IC_LARGE_MENU_SOURCE_LIMIT);
 again:
+    // Selection keys use this count, so set it before the loading state skips the layout.
+    count_displayed = count;
     sbuf_clear(eb->extra);
     scrollbar.rows = 0;
     last_rows_visible = 0;
@@ -16692,7 +16685,6 @@ again:
     ssize_t preview_len = -1;
     const ssize_t rendered_input_rows = edit_completion_preview_input_rows(
         env, eb, selected, header_rows + footer_rows + 2, &preview_len);
-    count_displayed = count;
     if (selected >= count_displayed) {
         selected = (count_displayed > 0 ? count_displayed - 1 : -1);
         goto again;
@@ -16996,6 +16988,10 @@ read_key:
         if (edit_accept_completion(env, eb, selected)) {
             completion_applied = true;
         }
+    } else if (c == KEY_ENTER && count <= 0) {
+        // Enter accepts a candidate in this menu. Keep the line if no candidate has arrived.
+        c = 0;
+        edit_refresh(env, eb);
     } else if (c == KEY_BACKSP || c == KEY_DEL || !code_is_virt_key(c) || c == ' ') {
         bool edited = true;
         char chr = 0;
@@ -26830,7 +26826,8 @@ ic_public bool ic_status_line_under_menu_is_enabled(void) {
     return env != NULL && env->status_line_under_menu;
 }
 
-static ic_mouse_clicking_mode_t ic_normalize_mouse_clicking_mode(ic_mouse_clicking_mode_t mode) {
+ic_private ic_mouse_clicking_mode_t
+ic_normalize_mouse_clicking_mode(ic_mouse_clicking_mode_t mode) {
     switch (mode) {
         case IC_MOUSE_CLICKING_DISABLED:
         case IC_MOUSE_CLICKING_SIMPLE:

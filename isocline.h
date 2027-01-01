@@ -44,7 +44,7 @@
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -87,7 +87,7 @@ extern "C" {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -130,7 +130,7 @@ extern "C" {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -2140,7 +2140,7 @@ char* ic_escape_bbcode(const char* text);
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -2173,7 +2173,7 @@ char* ic_escape_bbcode(const char* text);
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -2354,7 +2354,7 @@ ic_private char* mem_strndup(alloc_t* mem, const char* s, ssize_t n);
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -2422,7 +2422,7 @@ ic_private alloc_t ic_default_allocator(void) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -2453,7 +2453,7 @@ ic_private alloc_t ic_default_allocator(void) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -2487,7 +2487,7 @@ ic_private alloc_t ic_default_allocator(void) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -2708,7 +2708,7 @@ ic_private void attrbuf_delete_at(attrbuf_t* ab, ssize_t pos, ssize_t count);
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -2748,7 +2748,7 @@ ic_private void attrbuf_delete_at(attrbuf_t* ab, ssize_t pos, ssize_t count);
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -3450,7 +3450,7 @@ ic_private void attrbuf_delete_at(attrbuf_t* ab, ssize_t pos, ssize_t count) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -3481,7 +3481,7 @@ ic_private void attrbuf_delete_at(attrbuf_t* ab, ssize_t pos, ssize_t count) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -3550,7 +3550,7 @@ ic_private void bbcode_append(bbcode_t* bb, const char* s, stringbuf_t* out, att
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -4642,7 +4642,7 @@ ic_private ssize_t bbcode_column_width(bbcode_t* bb, const char* s) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -5012,7 +5012,7 @@ ic_private char* mem_strndup(alloc_t* mem, const char* s, ssize_t n) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -5047,7 +5047,7 @@ ic_private char* mem_strndup(alloc_t* mem, const char* s, ssize_t n) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -5084,7 +5084,7 @@ ic_private char* mem_strndup(alloc_t* mem, const char* s, ssize_t n) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -5192,7 +5192,7 @@ struct ic_completion_env_s {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -5943,7 +5943,7 @@ ic_public void ic_complete_filename(ic_completion_env_t* cenv, const char* prefi
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -5980,7 +5980,7 @@ ic_public void ic_complete_filename(ic_completion_env_t* cenv, const char* prefi
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -6977,7 +6977,7 @@ static void default_filename_completer(ic_completion_env_t* cenv, const char* pr
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -7022,7 +7022,7 @@ static void default_filename_completer(ic_completion_env_t* cenv, const char* pr
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
 
   Permission is hereby granted, free of charge, to any person obtaining a copy
   of this software and associated documentation files (the "Software"), to deal
@@ -7076,7 +7076,7 @@ ic_private bool ic_fuzzy_trim_token(const char** token_start, size_t* token_len)
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
 
   Permission is hereby granted, free of charge, to any person obtaining a copy
   of this software and associated documentation files (the "Software"), to deal
@@ -7196,7 +7196,7 @@ static inline editline_viewport_t editline_viewport_for(ssize_t input_rows, ssiz
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -7251,7 +7251,7 @@ ic_private ssize_t find_matching_brace(const char* s, ssize_t cursor_pos, const 
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -7299,7 +7299,7 @@ ic_private bool ic_prompt_line_replacement_should_activate(
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -8039,7 +8039,7 @@ static bool editor_pos_is_at_end(editor_t* eb) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -8420,7 +8420,7 @@ static bool edit_pos_is_at_row_end(ic_env_t* env, editor_t* eb) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -8708,7 +8708,7 @@ static bool edit_try_spell_correct_on_enter(ic_env_t* env, editor_t* eb) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -9166,7 +9166,7 @@ static stringbuf_t* edit_render_extra(ic_env_t* env, editor_t* eb, attrbuf_t* at
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -10186,7 +10186,7 @@ static void edit_refresh_hint(ic_env_t* env, editor_t* eb) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -10857,7 +10857,7 @@ static void edit_insert_char(ic_env_t* env, editor_t* eb, char c) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -10988,7 +10988,7 @@ static const help_line_t help_lines[] = {
 
 static const char* help_initial =
     "[ic-info]"
-    "Isocline for CJ's Shell, copyright (c) 2026 Caden Finley.\n"
+    "Isocline for CJ's Shell, copyright (c) 2027 Caden Finley.\n"
     "Original Isocline, copyright (c) 2021 Daan Leijen.\n"
     "This distribution of isocline is a fork of <[url]https://github.com/daanx/isocline[/url]>\n"
     "This is free software; you can redistribute it and/or\n"
@@ -11243,7 +11243,7 @@ static void edit_show_help(ic_env_t* env, editor_t* eb) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -11938,7 +11938,7 @@ static void edit_disable_menu_mouse_scroll(ic_env_t* env, bool enabled) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
 
   Permission is hereby granted, free of charge, to any person obtaining a copy
   of this software and associated documentation files (the "Software"), to deal
@@ -13480,7 +13480,7 @@ static edit_menu_input_t edit_menu_handle_input(ic_env_t* env, editor_t* eb, cod
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -15049,7 +15049,7 @@ static void edit_history_search_with_current_line(ic_env_t* env, editor_t* eb) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -15685,7 +15685,7 @@ again:;
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
 
   Permission is hereby granted, free of charge, to any person obtaining a copy
   of this software and associated documentation files (the "Software"), to deal
@@ -16013,7 +16013,7 @@ done:
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -17233,7 +17233,7 @@ static void edit_generate_completions(ic_env_t* env, editor_t* eb, bool autotab)
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
 
   Permission is hereby granted, free of charge, to any person obtaining a copy
   of this software and associated documentation files (the "Software"), to deal
@@ -18373,7 +18373,7 @@ static bool edit_vi_handle_key(ic_env_t* env, editor_t* eb, code_t c) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -19538,7 +19538,7 @@ edit_loop_entry:
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -20058,7 +20058,7 @@ ic_public bool ic_current_loop_reset(const char* new_buffer, const char* new_pro
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -20379,7 +20379,7 @@ ic_private ssize_t find_matching_brace(const char* s, ssize_t cursor_pos, const 
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -21918,7 +21918,7 @@ static bool history_remove_at_unlocked(history_t* h, ssize_t n, ssize_t count,
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -22347,7 +22347,7 @@ ic_private bool history_snapshot_fuzzy_search(const history_t* h, const history_
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -24262,7 +24262,7 @@ ic_private void history_apply_file_limit(history_t* h) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
 
   Permission is hereby granted, free of charge, to any person obtaining a copy
   of this software and associated documentation files (the "Software"), to deal
@@ -24483,7 +24483,7 @@ ic_private bool ic_fuzzy_trim_token(const char** token_start, size_t* token_len)
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -24519,7 +24519,7 @@ ic_private bool ic_fuzzy_trim_token(const char** token_start, size_t* token_len)
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -24894,7 +24894,7 @@ ic_private void ic_env_clear_initial_input(ic_env_t* env) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -24931,7 +24931,7 @@ ic_private void ic_env_clear_initial_input(ic_env_t* env) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -25822,7 +25822,7 @@ ic_public const char* ic_key_binding_profile_default_specs(ic_key_action_t actio
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -27306,7 +27306,7 @@ ic_public const char* ic_strdup(const char* s) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -27395,7 +27395,7 @@ void ic_style_close(void) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -27438,7 +27438,7 @@ void ic_style_close(void) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -27836,7 +27836,7 @@ ic_public char* ic_readline_ex(const char* prompt_text, ic_completer_fun_t* comp
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -28272,7 +28272,7 @@ ic_public void ic_term_underline_color_rgb(uint32_t hcolor) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -28727,7 +28727,7 @@ ic_public bool ic_typeahead_discard(void) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -28779,7 +28779,7 @@ ic_private bool ic_prompt_line_replacement_should_activate(
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -30155,7 +30155,7 @@ ic_public long ic_match_any_token(const char* s, long pos, ic_is_char_class_fun_
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -30245,7 +30245,7 @@ static bool term_get_cursor_pos(term_t* term, ssize_t* row, ssize_t* col);
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -31437,7 +31437,7 @@ static void term_update_ansi16(term_t* term) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -32880,7 +32880,7 @@ static void tty_done_raw(tty_t* tty) {
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -33548,7 +33548,7 @@ alt:
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -33744,7 +33744,7 @@ ic_private bool editstate_restore(alloc_t* mem, editstate_t** es, const char** i
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 

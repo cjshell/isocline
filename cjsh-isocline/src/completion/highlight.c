@@ -5,7 +5,7 @@
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 

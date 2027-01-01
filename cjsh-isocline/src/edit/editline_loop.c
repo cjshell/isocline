@@ -170,8 +170,8 @@ static bool edit_update_status_message(ic_env_t* env, editor_t* eb) {
             break;
     }
 
-    char shortcuts[EDIT_STATUS_HINT_BUFFER_LEN] = "";
     char vi_badge[96] = "";
+    char shortcuts[EDIT_STATUS_HINT_BUFFER_LEN + sizeof(vi_badge) + 1] = "";
     const bool show_vi_badge = (mode != IC_STATUS_HINT_OFF &&
                                 edit_vi_format_status_badge(env, eb, vi_badge, sizeof(vi_badge)));
     if (request_default) {
@@ -180,27 +180,18 @@ static bool edit_update_status_message(ic_env_t* env, editor_t* eb) {
         if (show_vi_badge) {
             (void)snprintf(shortcuts, sizeof(shortcuts), "%s  %s", vi_badge, default_hints);
         } else {
-            (void)ic_strncpy(shortcuts, (ssize_t)sizeof(shortcuts), default_hints,
-                             (ssize_t)sizeof(shortcuts) - 1);
+            (void)ic_strcpy(shortcuts, (ssize_t)sizeof(shortcuts), default_hints);
         }
     } else if (show_vi_badge) {
-        (void)ic_strncpy(shortcuts, (ssize_t)sizeof(shortcuts), vi_badge,
-                         (ssize_t)sizeof(shortcuts) - 1);
+        (void)ic_strcpy(shortcuts, (ssize_t)sizeof(shortcuts), vi_badge);
     }
 
     const char* mouse_status = "";
     char mouse_status_bbcode[EDIT_STATUS_HINT_BUFFER_LEN];
     if ((eb->mouse_reporting_enabled || eb->mouse_terminal_selection_suspended) &&
         env->mouse_reporting_status_line_enabled) {
-        char mouse_status_text[EDIT_STATUS_HINT_BUFFER_LEN];
-        edit_format_mouse_enabled_status_hint(env, true, mouse_status_text,
-                                              sizeof(mouse_status_text));
-        if (snprintf(mouse_status_bbcode, sizeof(mouse_status_bbcode), "[ic-status]%s[/]",
-                     mouse_status_text) >= 0) {
-            mouse_status = mouse_status_bbcode;
-        } else {
-            mouse_status = "[ic-status]Mouse clicking is enabled[/]";
-        }
+        mouse_status =
+            edit_mouse_status_hint(env, mouse_status_bbcode, sizeof(mouse_status_bbcode));
     }
 
     bool changed = edit_set_status_text(eb->mouse_status, mouse_status);

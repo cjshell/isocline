@@ -158,24 +158,23 @@ static bool edit_format_default_status_hints(ic_env_t* env, char* buffer, size_t
     return true;
 }
 
-static void edit_format_mouse_enabled_status_hint(ic_env_t* env, bool include_disable_hint,
-                                                  char* buffer, size_t buflen) {
+static const char* edit_mouse_status_hint(ic_env_t* env, char* buffer, size_t buflen) {
+    const char* fallback = "[ic-status]Mouse clicking is enabled[/]";
     if (buffer == NULL || buflen == 0) {
-        return;
+        return fallback;
     }
-
-    if (include_disable_hint) {
-        char mouse_toggle_keys[EDIT_STATUS_HINT_KEYS_LEN];
-        format_binding_keys(env, IC_KEY_ACTION_TOGGLE_MOUSE_REPORTING, mouse_toggle_keys,
-                            sizeof(mouse_toggle_keys), true);
-        if (mouse_toggle_keys[0] != '\0' && strcmp(mouse_toggle_keys, "(unbound)") != 0 &&
-            snprintf(buffer, buflen, "Mouse clicking is enabled (press %s to disable)",
-                     mouse_toggle_keys) >= 0) {
-            return;
+    char mouse_toggle_keys[EDIT_STATUS_HINT_KEYS_LEN];
+    format_binding_keys(env, IC_KEY_ACTION_TOGGLE_MOUSE_REPORTING, mouse_toggle_keys,
+                        sizeof(mouse_toggle_keys), true);
+    if (mouse_toggle_keys[0] != '\0' && strcmp(mouse_toggle_keys, "(unbound)") != 0) {
+        const int written = snprintf(
+            buffer, buflen, "[ic-status]Mouse clicking is enabled (press %s to disable)[/]",
+            mouse_toggle_keys);
+        if (written >= 0 && (size_t)written < buflen) {
+            return buffer;
         }
     }
-
-    (void)ic_strncpy(buffer, (ssize_t)buflen, "Mouse clicking is enabled", (ssize_t)buflen - 1);
+    return fallback;
 }
 
 static bool edit_mouse_mode_supports_editing_capture(ic_mouse_clicking_mode_t mode) {

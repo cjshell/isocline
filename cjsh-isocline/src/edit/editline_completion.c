@@ -687,16 +687,7 @@ again:
 
     const bool menu_mouse_click_enabled =
         (menu_mouse_scroll_enabled || eb->mouse_reporting_enabled);
-    char mouse_suffix[EDIT_STATUS_HINT_BUFFER_LEN];
-    mouse_suffix[0] = '\0';
-    if (menu_mouse_click_enabled) {
-        char mouse_status_text[EDIT_STATUS_HINT_BUFFER_LEN];
-        edit_format_mouse_enabled_status_hint(env, false, mouse_status_text,
-                                              sizeof(mouse_status_text));
-        if (snprintf(mouse_suffix, sizeof(mouse_suffix), " (%s)", mouse_status_text) < 0) {
-            mouse_suffix[0] = '\0';
-        }
-    }
+    const char* mouse_suffix = (menu_mouse_click_enabled ? " (Mouse clicking is enabled)" : "");
 
     const char* footer = (env->no_help ? "" : edit_completion_menu_footer);
     const ssize_t footer_rows = edit_menu_rendered_rows(env, eb, footer);

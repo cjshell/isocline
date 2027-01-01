@@ -160,7 +160,9 @@ static void tty_wakeup(tty_t* tty) {
         return;
     }
     uint8_t byte = 1;
-    (void)write(tty->wake_pipe[1], &byte, sizeof(byte));
+    // A full pipe already wakes the reader. Only an interruption needs another attempt.
+    while (write(tty->wake_pipe[1], &byte, sizeof(byte)) < 0 && errno == EINTR) {
+    }
 }
 
 ic_private bool code_is_ascii_char(code_t c, char* chr) {

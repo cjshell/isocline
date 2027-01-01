@@ -992,6 +992,23 @@ static uint64_t history_file_mtime(const struct stat* status) {
 // history file, so its records are not hidden.
 #define IC_HISTORY_LOCK_WORDS (6)
 
+static bool history_write_at(int fd, const void* data, size_t len, off_t offset) {
+    const char* bytes = data;
+    while (len > 0) {
+        const ssize_t written = pwrite(fd, bytes, len, offset);
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            return false;
+        }
+        bytes += written;
+        len -= (size_t)written;
+        offset += written;
+    }
+    return true;
+}
+
 // Record the state of the file after a transaction.
 static void history_lock_commit(history_t* h, int lock_fd) {
     const uint64_t gen = history_lock_read_gen(lock_fd) + 1;
@@ -1003,9 +1020,8 @@ static void history_lock_commit(history_t* h, int lock_fd) {
         words[4] = history_file_mtime(&store->file_status);
         words[5] = store->file_records >= 0 ? (uint64_t)store->file_records + 1 : 0;
     }
-    (void)pwrite(lock_fd, words, sizeof(words), 0);
+    h->has_disk_lock_gen = history_write_at(lock_fd, words, sizeof(words), 0);
     h->disk_lock_gen = gen;
-    h->has_disk_lock_gen = true;
 }
 
 // Read the limit and the number of records that the last writer of `fname` recorded. Each value
@@ -1090,14 +1106,10 @@ static bool history_erase_range(int fd, size_t start, size_t end) {
     memset(empty, '\n', sizeof(empty));
     while (start < end) {
         const size_t len = end - start < sizeof(empty) ? end - start : sizeof(empty);
-        const ssize_t written = pwrite(fd, empty, len, (off_t)start);
-        if (written < 0 && errno == EINTR) {
-            continue;
-        }
-        if (written <= 0) {
+        if (!history_write_at(fd, empty, len, (off_t)start)) {
             return false;
         }
-        start += (size_t)written;
+        start += len;
     }
     return true;
 }
@@ -1399,7 +1411,7 @@ static bool history_blank_omitted(history_t* h, history_store_t* store) {
         memset(line, ' ', len);
         line[0] = '#';
         line[len - 1] = '\n';
-        ok = pwrite(fd, line, len, (off_t)range->start) == (ssize_t)len;
+        ok = history_write_at(fd, line, len, (off_t)range->start);
         mem_free(h->mem, line);
         range->blank = ok;
     }

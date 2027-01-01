@@ -649,7 +649,7 @@ static void edit_set_bracketed_paste(ic_env_t* env, bool enabled) {
 
 ic_private char* ic_editline(ic_env_t* env, const char* prompt_text,
                              const char* inline_right_text) {
-    (void)tty_start_raw(env->tty);
+    (void)tty_start_editor(env->tty, env->editor_callback != NULL);
     tty_enable_typeahead_capture_mode(env->tty, env->typeahead_enabled);
     term_start_raw(env->term);
     char* line = edit_line(env, prompt_text, inline_right_text);

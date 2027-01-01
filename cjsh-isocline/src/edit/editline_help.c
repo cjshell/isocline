@@ -5,7 +5,7 @@
 
   MIT License
 
-  Copyright (c) 2026 Caden Finley
+  Copyright (c) 2027 Caden Finley
   Copyright (c) 2021 Daan Leijen
   Largely modified for CJ's Shell
 
@@ -136,7 +136,7 @@ static const help_line_t help_lines[] = {
 
 static const char* help_initial =
     "[ic-info]"
-    "Isocline for CJ's Shell, copyright (c) 2026 Caden Finley.\n"
+    "Isocline for CJ's Shell, copyright (c) 2027 Caden Finley.\n"
     "Original Isocline, copyright (c) 2021 Daan Leijen.\n"
     "This distribution of isocline is a fork of <[url]https://github.com/daanx/isocline[/url]>\n"
     "This is free software; you can redistribute it and/or\n"

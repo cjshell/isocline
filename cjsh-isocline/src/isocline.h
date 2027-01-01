@@ -611,6 +611,10 @@ void ic_style_close(void);
 
 #define IC_HISTORY_MAX_ENTRIES 5000
 
+/// Use this optional metadata key to identify records. History search omits it from details and
+/// sort choices.
+#define IC_HISTORY_EVENT_ID_KEY "ic_event_id"
+
 /// Enable history.
 /// Use a \a NULL filename to not persist the history. Use -1 for max_entries to
 /// select the default (200). Values above IC_HISTORY_MAX_ENTRIES use that limit.
@@ -635,6 +639,14 @@ void ic_history_apply_file_limit(void);
 /// The history of the editor follows ic_enable_history_duplicates(). A file shows all records.
 /// Returns false, and removes nothing, when an entry does not exist or cannot be removed.
 bool ic_history_remove_at(const char* fname, long index, long count);
+
+/// Read a metadata value during the callback. Do not call the editor from the callback.
+typedef void(ic_history_removed_fun_t)(const char* value, void* arg);
+
+/// Remove entries as in ic_history_remove_at. After a successful write, call removed for
+/// each entry with the given key, from newest to oldest. The value expires after the call.
+bool ic_history_remove_at_with_metadata(const char* fname, long index, long count, const char* key,
+                                        ic_history_removed_fun_t* removed, void* arg);
 
 /// Remove the last entry in the history.
 /// The last returned input from ic_readline() is automatically added to the

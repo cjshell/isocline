@@ -333,6 +333,10 @@ static void history_search_append_inline_metadata_value(stringbuf_t* sb, const c
     }
 }
 
+static bool history_search_visible_metadata_key(const char* key) {
+    return key != NULL && key[0] != '\0' && ic_stricmp(key, IC_HISTORY_EVENT_ID_KEY) != 0;
+}
+
 static void history_search_build_expanded_metadata(stringbuf_t* suffix,
                                                    const history_entry_t* entry) {
     if (suffix == NULL) {
@@ -347,7 +351,7 @@ static void history_search_build_expanded_metadata(stringbuf_t* suffix,
     (void)sbuf_append(suffix, " [");
     for (ssize_t i = 0; i < entry->metadata_count; ++i) {
         const char* key = entry->metadata[i].key;
-        if (key == NULL || key[0] == '\0') {
+        if (!history_search_visible_metadata_key(key)) {
             continue;
         }
         const char* value = entry->metadata[i].value;
@@ -696,7 +700,7 @@ static bool history_search_sort_choices_append_metadata_key(ic_env_t* env,
                                                             ssize_t* choice_count,
                                                             ssize_t* choice_capacity,
                                                             const char* key) {
-    if (key == NULL || key[0] == '\0') {
+    if (!history_search_visible_metadata_key(key)) {
         return true;
     }
     if (history_search_sort_choice_key_seen(*choices, *choice_count, key)) {

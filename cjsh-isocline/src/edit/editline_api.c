@@ -159,7 +159,7 @@ ic_public bool ic_redraw_input(const char* message) {
 ic_public bool ic_execute_key_action(ic_key_action_t action) {
     ic_env_t* env = ic_get_env();
     if (env == NULL || env->current_editor == NULL || action == IC_KEY_ACTION_RUNOFF ||
-        action < IC_KEY_ACTION_NONE || action >= IC_KEY_ACTION__MAX) {
+        (unsigned)action >= IC_KEY_ACTION__MAX) {
         return false;
     }
 

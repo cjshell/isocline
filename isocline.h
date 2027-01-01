@@ -11375,24 +11375,23 @@ static bool edit_format_default_status_hints(ic_env_t* env, char* buffer, size_t
     return true;
 }
 
-static void edit_format_mouse_enabled_status_hint(ic_env_t* env, bool include_disable_hint,
-                                                  char* buffer, size_t buflen) {
+static const char* edit_mouse_status_hint(ic_env_t* env, char* buffer, size_t buflen) {
+    const char* fallback = "[ic-status]Mouse clicking is enabled[/]";
     if (buffer == NULL || buflen == 0) {
-        return;
+        return fallback;
     }
-
-    if (include_disable_hint) {
-        char mouse_toggle_keys[EDIT_STATUS_HINT_KEYS_LEN];
-        format_binding_keys(env, IC_KEY_ACTION_TOGGLE_MOUSE_REPORTING, mouse_toggle_keys,
-                            sizeof(mouse_toggle_keys), true);
-        if (mouse_toggle_keys[0] != '\0' && strcmp(mouse_toggle_keys, "(unbound)") != 0 &&
-            snprintf(buffer, buflen, "Mouse clicking is enabled (press %s to disable)",
-                     mouse_toggle_keys) >= 0) {
-            return;
+    char mouse_toggle_keys[EDIT_STATUS_HINT_KEYS_LEN];
+    format_binding_keys(env, IC_KEY_ACTION_TOGGLE_MOUSE_REPORTING, mouse_toggle_keys,
+                        sizeof(mouse_toggle_keys), true);
+    if (mouse_toggle_keys[0] != '\0' && strcmp(mouse_toggle_keys, "(unbound)") != 0) {
+        const int written = snprintf(
+            buffer, buflen, "[ic-status]Mouse clicking is enabled (press %s to disable)[/]",
+            mouse_toggle_keys);
+        if (written >= 0 && (size_t)written < buflen) {
+            return buffer;
         }
     }
-
-    (void)ic_strncpy(buffer, (ssize_t)buflen, "Mouse clicking is enabled", (ssize_t)buflen - 1);
+    return fallback;
 }
 
 static bool edit_mouse_mode_supports_editing_capture(ic_mouse_clicking_mode_t mode) {
@@ -16671,16 +16670,7 @@ again:
 
     const bool menu_mouse_click_enabled =
         (menu_mouse_scroll_enabled || eb->mouse_reporting_enabled);
-    char mouse_suffix[EDIT_STATUS_HINT_BUFFER_LEN];
-    mouse_suffix[0] = '\0';
-    if (menu_mouse_click_enabled) {
-        char mouse_status_text[EDIT_STATUS_HINT_BUFFER_LEN];
-        edit_format_mouse_enabled_status_hint(env, false, mouse_status_text,
-                                              sizeof(mouse_status_text));
-        if (snprintf(mouse_suffix, sizeof(mouse_suffix), " (%s)", mouse_status_text) < 0) {
-            mouse_suffix[0] = '\0';
-        }
-    }
+    const char* mouse_suffix = (menu_mouse_click_enabled ? " (Mouse clicking is enabled)" : "");
 
     const char* footer = (env->no_help ? "" : edit_completion_menu_footer);
     const ssize_t footer_rows = edit_menu_rendered_rows(env, eb, footer);
@@ -18523,8 +18513,8 @@ static bool edit_update_status_message(ic_env_t* env, editor_t* eb) {
             break;
     }
 
-    char shortcuts[EDIT_STATUS_HINT_BUFFER_LEN] = "";
     char vi_badge[96] = "";
+    char shortcuts[EDIT_STATUS_HINT_BUFFER_LEN + sizeof(vi_badge) + 1] = "";
     const bool show_vi_badge = (mode != IC_STATUS_HINT_OFF &&
                                 edit_vi_format_status_badge(env, eb, vi_badge, sizeof(vi_badge)));
     if (request_default) {
@@ -18533,27 +18523,18 @@ static bool edit_update_status_message(ic_env_t* env, editor_t* eb) {
         if (show_vi_badge) {
             (void)snprintf(shortcuts, sizeof(shortcuts), "%s  %s", vi_badge, default_hints);
         } else {
-            (void)ic_strncpy(shortcuts, (ssize_t)sizeof(shortcuts), default_hints,
-                             (ssize_t)sizeof(shortcuts) - 1);
+            (void)ic_strcpy(shortcuts, (ssize_t)sizeof(shortcuts), default_hints);
         }
     } else if (show_vi_badge) {
-        (void)ic_strncpy(shortcuts, (ssize_t)sizeof(shortcuts), vi_badge,
-                         (ssize_t)sizeof(shortcuts) - 1);
+        (void)ic_strcpy(shortcuts, (ssize_t)sizeof(shortcuts), vi_badge);
     }
 
     const char* mouse_status = "";
     char mouse_status_bbcode[EDIT_STATUS_HINT_BUFFER_LEN];
     if ((eb->mouse_reporting_enabled || eb->mouse_terminal_selection_suspended) &&
         env->mouse_reporting_status_line_enabled) {
-        char mouse_status_text[EDIT_STATUS_HINT_BUFFER_LEN];
-        edit_format_mouse_enabled_status_hint(env, true, mouse_status_text,
-                                              sizeof(mouse_status_text));
-        if (snprintf(mouse_status_bbcode, sizeof(mouse_status_bbcode), "[ic-status]%s[/]",
-                     mouse_status_text) >= 0) {
-            mouse_status = mouse_status_bbcode;
-        } else {
-            mouse_status = "[ic-status]Mouse clicking is enabled[/]";
-        }
+        mouse_status =
+            edit_mouse_status_hint(env, mouse_status_bbcode, sizeof(mouse_status_bbcode));
     }
 
     bool changed = edit_set_status_text(eb->mouse_status, mouse_status);
@@ -19686,7 +19667,7 @@ ic_public bool ic_redraw_input(const char* message) {
 ic_public bool ic_execute_key_action(ic_key_action_t action) {
     ic_env_t* env = ic_get_env();
     if (env == NULL || env->current_editor == NULL || action == IC_KEY_ACTION_RUNOFF ||
-        action < IC_KEY_ACTION_NONE || action >= IC_KEY_ACTION__MAX) {
+        (unsigned)action >= IC_KEY_ACTION__MAX) {
         return false;
     }
 
@@ -23307,6 +23288,23 @@ static uint64_t history_file_mtime(const struct stat* status) {
 // history file, so its records are not hidden.
 #define IC_HISTORY_LOCK_WORDS (6)
 
+static bool history_write_at(int fd, const void* data, size_t len, off_t offset) {
+    const char* bytes = data;
+    while (len > 0) {
+        const ssize_t written = pwrite(fd, bytes, len, offset);
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            return false;
+        }
+        bytes += written;
+        len -= (size_t)written;
+        offset += written;
+    }
+    return true;
+}
+
 // Record the state of the file after a transaction.
 static void history_lock_commit(history_t* h, int lock_fd) {
     const uint64_t gen = history_lock_read_gen(lock_fd) + 1;
@@ -23318,9 +23316,8 @@ static void history_lock_commit(history_t* h, int lock_fd) {
         words[4] = history_file_mtime(&store->file_status);
         words[5] = store->file_records >= 0 ? (uint64_t)store->file_records + 1 : 0;
     }
-    (void)pwrite(lock_fd, words, sizeof(words), 0);
+    h->has_disk_lock_gen = history_write_at(lock_fd, words, sizeof(words), 0);
     h->disk_lock_gen = gen;
-    h->has_disk_lock_gen = true;
 }
 
 // Read the limit and the number of records that the last writer of `fname` recorded. Each value
@@ -23405,14 +23402,10 @@ static bool history_erase_range(int fd, size_t start, size_t end) {
     memset(empty, '\n', sizeof(empty));
     while (start < end) {
         const size_t len = end - start < sizeof(empty) ? end - start : sizeof(empty);
-        const ssize_t written = pwrite(fd, empty, len, (off_t)start);
-        if (written < 0 && errno == EINTR) {
-            continue;
-        }
-        if (written <= 0) {
+        if (!history_write_at(fd, empty, len, (off_t)start)) {
             return false;
         }
-        start += (size_t)written;
+        start += len;
     }
     return true;
 }
@@ -23714,7 +23707,7 @@ static bool history_blank_omitted(history_t* h, history_store_t* store) {
         memset(line, ' ', len);
         line[0] = '#';
         line[len - 1] = '\n';
-        ok = pwrite(fd, line, len, (off_t)range->start) == (ssize_t)len;
+        ok = history_write_at(fd, line, len, (off_t)range->start);
         mem_free(h->mem, line);
         range->blank = ok;
     }
@@ -31538,7 +31531,9 @@ static void tty_wakeup(tty_t* tty) {
         return;
     }
     uint8_t byte = 1;
-    (void)write(tty->wake_pipe[1], &byte, sizeof(byte));
+    // A full pipe already wakes the reader. Only an interruption needs another attempt.
+    while (write(tty->wake_pipe[1], &byte, sizeof(byte)) < 0 && errno == EINTR) {
+    }
 }
 
 ic_private bool code_is_ascii_char(code_t c, char* chr) {

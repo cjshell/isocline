@@ -1085,7 +1085,8 @@ ic_public bool ic_status_line_under_menu_is_enabled(void) {
     return env != NULL && env->status_line_under_menu;
 }
 
-static ic_mouse_clicking_mode_t ic_normalize_mouse_clicking_mode(ic_mouse_clicking_mode_t mode) {
+ic_private ic_mouse_clicking_mode_t
+ic_normalize_mouse_clicking_mode(ic_mouse_clicking_mode_t mode) {
     switch (mode) {
         case IC_MOUSE_CLICKING_DISABLED:
         case IC_MOUSE_CLICKING_SIMPLE:

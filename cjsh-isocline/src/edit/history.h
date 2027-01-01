@@ -107,8 +107,17 @@ ic_private void history_load_from(history_t* h, const char* fname, long max_entr
 ic_private void history_load_file(history_t* h, const char* fname, long max_entries, bool shared);
 ic_private void history_set_file_limit(history_t* h, long max_records);
 ic_private void history_apply_file_limit(history_t* h);
-ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count);
-ic_private bool history_remove_from_file(alloc_t* mem, const char* fname, ssize_t n, ssize_t count);
+
+typedef struct history_removal_s {
+    const char* key;
+    ic_history_removed_fun_t* removed;
+    void* arg;
+} history_removal_t;
+
+ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count,
+                                  const history_removal_t* notify);
+ic_private bool history_remove_from_file(alloc_t* mem, const char* fname, ssize_t n, ssize_t count,
+                                         const history_removal_t* notify);
 
 ic_private bool history_push(history_t* h, const char* entry);
 ic_private bool history_set_view(history_t* h, const char* const* entries, const char* cwd);

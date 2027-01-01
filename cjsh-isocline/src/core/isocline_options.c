@@ -434,12 +434,20 @@ ic_public void ic_history_apply_file_limit(void) {
 }
 
 ic_public bool ic_history_remove_at(const char* fname, long index, long count) {
+    return ic_history_remove_at_with_metadata(fname, index, count, NULL, NULL, NULL);
+}
+
+ic_public bool ic_history_remove_at_with_metadata(const char* fname, long index, long count,
+                                                  const char* key,
+                                                  ic_history_removed_fun_t* removed, void* arg) {
     ic_env_t* env = ic_get_env();
-    if (env == NULL || index < 0 || count < 1) {
+    if (env == NULL || index < 0 || count < 1 || (removed != NULL && key == NULL)) {
         return false;
     }
-    return fname == NULL ? history_remove_at(env->history, index, count)
-                         : history_remove_from_file(env->mem, fname, index, count);
+    const history_removal_t notification = {key, removed, arg};
+    const history_removal_t* notify = removed == NULL ? NULL : &notification;
+    return fname == NULL ? history_remove_at(env->history, index, count, notify)
+                         : history_remove_from_file(env->mem, fname, index, count, notify);
 }
 
 ic_public bool ic_history_visit_entries(ic_history_visit_fun_t* visitor, void* arg,

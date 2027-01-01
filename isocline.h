@@ -915,6 +915,10 @@ void ic_style_close(void);
 
 #define IC_HISTORY_MAX_ENTRIES 5000
 
+/// Use this optional metadata key to identify records. History search omits it from details and
+/// sort choices.
+#define IC_HISTORY_EVENT_ID_KEY "ic_event_id"
+
 /// Enable history.
 /// Use a \a NULL filename to not persist the history. Use -1 for max_entries to
 /// select the default (200). Values above IC_HISTORY_MAX_ENTRIES use that limit.
@@ -939,6 +943,14 @@ void ic_history_apply_file_limit(void);
 /// The history of the editor follows ic_enable_history_duplicates(). A file shows all records.
 /// Returns false, and removes nothing, when an entry does not exist or cannot be removed.
 bool ic_history_remove_at(const char* fname, long index, long count);
+
+/// Read a metadata value during the callback. Do not call the editor from the callback.
+typedef void(ic_history_removed_fun_t)(const char* value, void* arg);
+
+/// Remove entries as in ic_history_remove_at. After a successful write, call removed for
+/// each entry with the given key, from newest to oldest. The value expires after the call.
+bool ic_history_remove_at_with_metadata(const char* fname, long index, long count, const char* key,
+                                        ic_history_removed_fun_t* removed, void* arg);
 
 /// Remove the last entry in the history.
 /// The last returned input from ic_readline() is automatically added to the
@@ -5279,8 +5291,17 @@ ic_private void history_load_from(history_t* h, const char* fname, long max_entr
 ic_private void history_load_file(history_t* h, const char* fname, long max_entries, bool shared);
 ic_private void history_set_file_limit(history_t* h, long max_records);
 ic_private void history_apply_file_limit(history_t* h);
-ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count);
-ic_private bool history_remove_from_file(alloc_t* mem, const char* fname, ssize_t n, ssize_t count);
+
+typedef struct history_removal_s {
+    const char* key;
+    ic_history_removed_fun_t* removed;
+    void* arg;
+} history_removal_t;
+
+ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count,
+                                  const history_removal_t* notify);
+ic_private bool history_remove_from_file(alloc_t* mem, const char* fname, ssize_t n, ssize_t count,
+                                         const history_removal_t* notify);
 
 ic_private bool history_push(history_t* h, const char* entry);
 ic_private bool history_set_view(history_t* h, const char* const* entries, const char* cwd);
@@ -13787,6 +13808,10 @@ static void history_search_append_inline_metadata_value(stringbuf_t* sb, const c
     }
 }
 
+static bool history_search_visible_metadata_key(const char* key) {
+    return key != NULL && key[0] != '\0' && ic_stricmp(key, IC_HISTORY_EVENT_ID_KEY) != 0;
+}
+
 static void history_search_build_expanded_metadata(stringbuf_t* suffix,
                                                    const history_entry_t* entry) {
     if (suffix == NULL) {
@@ -13801,7 +13826,7 @@ static void history_search_build_expanded_metadata(stringbuf_t* suffix,
     (void)sbuf_append(suffix, " [");
     for (ssize_t i = 0; i < entry->metadata_count; ++i) {
         const char* key = entry->metadata[i].key;
-        if (key == NULL || key[0] == '\0') {
+        if (!history_search_visible_metadata_key(key)) {
             continue;
         }
         const char* value = entry->metadata[i].value;
@@ -14150,7 +14175,7 @@ static bool history_search_sort_choices_append_metadata_key(ic_env_t* env,
                                                             ssize_t* choice_count,
                                                             ssize_t* choice_capacity,
                                                             const char* key) {
-    if (key == NULL || key[0] == '\0') {
+    if (!history_search_visible_metadata_key(key)) {
         return true;
     }
     if (history_search_sort_choice_key_seen(*choices, *choice_count, key)) {
@@ -21829,7 +21854,8 @@ static bool history_push_with_metadata_unlocked(history_t* h, const char* entry,
 
 // Remove `count` entries that are not empty, from the nth newest to older ones. Remove the last
 // entry when n is negative.
-static bool history_remove_at_unlocked(history_t* h, ssize_t n, ssize_t count) {
+static bool history_remove_at_unlocked(history_t* h, ssize_t n, ssize_t count,
+                                       const history_removal_t* notify) {
     history_store_t* store = NULL;
     const bool previous_allow_duplicates = h->allow_duplicates;
     h->allow_duplicates = previous_allow_duplicates || n < 0;
@@ -21840,11 +21866,25 @@ static bool history_remove_at_unlocked(history_t* h, ssize_t n, ssize_t count) {
     if (!collected) {
         return false;
     }
+    // Keep pointers into the store's arena until the write succeeds. A failed attempt
+    // can retry with different entries if another shell changes the file.
+    const char** values = NULL;
+    ssize_t found = 0;
+    bool ok = count <= store->count;
+    if (ok && notify != NULL) {
+        values = mem_malloc_tp_n(h->mem, const char*, count);
+        ok = values != NULL;
+    }
     const bool skip_empty = n >= 0;
-    bool ok = true;
     for (ssize_t idx = store->count - 1; ok && count > 0 && idx >= 0; idx--) {
         if (skip_empty && (store->entries[idx].command[0] == '\0' || n-- > 0)) {
             continue;
+        }
+        if (notify != NULL) {
+            const char* value = history_entry_get_metadata(&store->entries[idx], notify->key);
+            if (value != NULL) {
+                values[found++] = value;
+            }
         }
         ok = history_store_omit_entry(store, &store->entries[idx]);
         history_store_remove_at(store, idx);
@@ -21860,6 +21900,12 @@ static bool history_remove_at_unlocked(history_t* h, ssize_t n, ssize_t count) {
         history_store_release(h->disk_store);
         h->disk_store = NULL;
     }
+    if (ok && notify != NULL) {
+        for (ssize_t i = 0; i < found; i++) {
+            notify->removed(values[i], notify->arg);
+        }
+    }
+    mem_free(h->mem, values);
     history_store_release(store);
     return ok;
 }
@@ -24060,7 +24106,8 @@ ic_private bool history_push_with_metadata(history_t* h, const char* entry,
 }
 
 // Remove `count` entries that are not empty from the file, from the nth newest to older ones.
-ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count) {
+ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count,
+                                  const history_removal_t* notify) {
     const int fd = history_begin_transaction(h);
     if (fd < 0) {
         return false;
@@ -24068,7 +24115,7 @@ ic_private bool history_remove_at(history_t* h, ssize_t n, ssize_t count) {
     bool ok = false;
     int attempts = 0;
     do {
-        ok = history_remove_at_unlocked(h, n, count);
+        ok = history_remove_at_unlocked(h, n, count, notify);
     } while (!ok && history_retry_transaction(h, &attempts));
     if (ok) {
         history_lock_commit(h, fd);
@@ -24093,13 +24140,13 @@ static history_t* history_for_file(alloc_t* mem, const char* fname) {
     return h;
 }
 
-ic_private bool history_remove_from_file(alloc_t* mem, const char* fname, ssize_t n,
-                                         ssize_t count) {
+ic_private bool history_remove_from_file(alloc_t* mem, const char* fname, ssize_t n, ssize_t count,
+                                         const history_removal_t* notify) {
     history_t* h = history_for_file(mem, fname);
     if (h == NULL) {
         return false;
     }
-    const bool ok = history_remove_at(h, n, count);
+    const bool ok = history_remove_at(h, n, count, notify);
     history_free(h);
     return ok;
 }
@@ -24120,7 +24167,7 @@ ic_private void history_remove_last(history_t* h) {
         h->pending = NULL;
         return;
     }
-    (void)history_remove_at(h, -1, 1);
+    (void)history_remove_at(h, -1, 1, NULL);
 }
 
 ic_private bool history_clear(history_t* h) {
@@ -26196,12 +26243,20 @@ ic_public void ic_history_apply_file_limit(void) {
 }
 
 ic_public bool ic_history_remove_at(const char* fname, long index, long count) {
+    return ic_history_remove_at_with_metadata(fname, index, count, NULL, NULL, NULL);
+}
+
+ic_public bool ic_history_remove_at_with_metadata(const char* fname, long index, long count,
+                                                  const char* key,
+                                                  ic_history_removed_fun_t* removed, void* arg) {
     ic_env_t* env = ic_get_env();
-    if (env == NULL || index < 0 || count < 1) {
+    if (env == NULL || index < 0 || count < 1 || (removed != NULL && key == NULL)) {
         return false;
     }
-    return fname == NULL ? history_remove_at(env->history, index, count)
-                         : history_remove_from_file(env->mem, fname, index, count);
+    const history_removal_t notification = {key, removed, arg};
+    const history_removal_t* notify = removed == NULL ? NULL : &notification;
+    return fname == NULL ? history_remove_at(env->history, index, count, notify)
+                         : history_remove_from_file(env->mem, fname, index, count, notify);
 }
 
 ic_public bool ic_history_visit_entries(ic_history_visit_fun_t* visitor, void* arg,
